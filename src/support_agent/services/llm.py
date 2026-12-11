@@ -376,6 +376,15 @@ class OpenAICompatibleClient:
                     payload["chat_template_kwargs"] = {"enable_thinking": False}
         else:
             payload = {**payload, "max_tokens": self.settings.llm_max_output_tokens or 512}
+        if (
+            not self.local
+            and self.settings.approved_remote_payloads is None
+            and purpose in {"knowledge", "general", "quiz"}
+            and "deepseek" in str(payload.get("model") or "").lower()
+            and "reasoner" not in str(payload.get("model") or "").lower()
+            and "thinking" not in payload
+        ):
+            payload = {**payload, "thinking": {"type": "disabled"}}
         approved_payloads = self.settings.approved_remote_payloads
         if not self.local and not routed_public and approved_payloads is not None:
             if remote_payload_sha256(payload) not in approved_payloads:

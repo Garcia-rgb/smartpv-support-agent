@@ -43,12 +43,14 @@ from .db import create_schema, get_db
 from .models import (
     AuditLog,
     Conversation,
+    DocumentChunk,
     Feedback,
     LoginSession,
     Message,
     MessageImage,
     OamPackageArtifact,
     OamSessionContext,
+    SourceDocument,
     UserAccount,
     utcnow,
 )
@@ -94,19 +96,22 @@ from .services.auth import (
 )
 from .services.automatic_backup import backup_loop
 from .services.backups import archive_source
+from .services.business_skills import SKILLS, select_skill
 from .services.cache import close_store, get_rate_limiter, get_store
 from .services.evaluation import describe_model, run_evaluation, summarize_layers
 from .services.input_routing import is_quiz
 from .services.issue_input import prepare_screenshot_question
-from .services.knowledge_access import require_readable_history
+from .services.knowledge_access import readable_chunk_clause, require_readable_history
 from .services.llm import OpenAICompatibleClient
 from .services.oam_models import compile_south_model, scan_model_library
 from .services.oam_pack import (
     DevicePlan,
     build_oam_package,
+    build_point_pack_zip,
     classify_pack_attachment,
     extract_device_plan,
     index_oam_tar,
+    inspect_oam_backup,
 )
 from .services.pointtable import MAX_BYTES as MAX_PROTOCOL_BYTES
 from .services.pointtable import PointTableError, generate_csv, validate_points
@@ -650,6 +655,13 @@ OAM_FOLLOWUP_PATTERN = re.compile(
     r"(?i)(?:把|将)?\s*(?:\d*NB\d+|第\s*\d+\s*台|#\d+|通讯地址|波特率|串口|容量|视在功率|功率因数|SN|ESN|设备数量|台数|北向|南向|算法|配置包|备份包|还原包).{0,24}(?:改|换|设|调|加|减|增|删|去|填|重出|重新生成)"
     r"|(?:增加到|减少到|扩到|换成|改成)\s*\d+\s*[台个]"
     r"|重新出包|重新生成包|修改配置包"
+    r"|(?:确认|同意|允许).{0,10}(?:跳过|联调|目标底包|目标设备)"
+    r"|生成联调包|导出\s*点表\s*ZIP|点表\s*ZIP|点表包"
+)
+_OAM_POINT_ZIP_RE = re.compile(r"点表包|仅点表|点表\s*ZIP|导出\s*ZIP|点表移植", re.IGNORECASE)
+_OAM_CANDIDATE_RE = re.compile(r"候选|先核对|先检查|不确定|是不是目标|确认是不是")
+_OAM_EXPLICIT_ACTION_RE = re.compile(
+    r"修改|改成|换成|出包|生成|确认(?:目标|跳过|生成|使用)?|按.{0,12}(?:出包|修改|生成|配)"
 )
 
 
@@ -755,9 +767,14 @@ async def process_unified_input(
     is_oam_followup = bool(
         oam_ctx is not None
         and not pack_uploads
-        and OAM_FOLLOWUP_PATTERN.search(prompt)
+        and (bool(image_uploads) or bool(OAM_FOLLOWUP_PATTERN.search(prompt)))
     )
-    is_oam_request = bool(pack_uploads) or is_oam_followup
+    prompt_skill = select_skill(prompt) if prompt else None
+    is_oam_request = (
+        bool(pack_uploads)
+        or is_oam_followup
+        or (bool(image_uploads) and prompt_skill == SKILLS["oam_pack"])
+    )
 
     if image_uploads or pack_uploads:
         total_images = 0
@@ -776,6 +793,26 @@ async def process_unified_input(
             if len(data) > limit or total_all > 40 * 1024 * 1024:
                 raise HTTPException(413, "配置文件超过大小限制")
             pack_data.append((Path(upload.filename or "attachment").name, data))
+
+        classified_packs: list[tuple[str, bytes, str]] = []
+        for fname, data in pack_data:
+            try:
+                role = classify_pack_attachment(fname, data)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            classified_packs.append((fname, data, role))
+
+        if (
+            classified_packs
+            and oam_ctx is None
+            and prompt_skill != SKILLS["oam_pack"]
+            and all(role == "generic_table" for _, _, role in classified_packs)
+        ):
+            raise HTTPException(
+                400,
+                "上传的表格未识别为数采E设备清单或南北向点表；"
+                "若需核对普通数据或生成通用点表，请在下方「工程工具」中使用对应功能。",
+            )
 
         for index, data in enumerate(image_data, 1):
             try:
@@ -796,8 +833,14 @@ async def process_unified_input(
         if image_texts:
             recognized = image_texts[0] if len(image_texts) == 1 else "\n\n".join(
                 f"【图片{index}】\n{text}" for index, text in enumerate(image_texts, 1))
+            if not is_oam_request:
+                rec_skill = select_skill(recognized)
+                if rec_skill == SKILLS["oam_pack"]:
+                    is_oam_request = True
     elif not prompt:
         raise HTTPException(400, "请输入问题或上传图片")
+    else:
+        classified_packs = []
 
     if is_oam_request:
         return await _process_oam_pack_turn(
@@ -813,7 +856,7 @@ async def process_unified_input(
             image_data=image_data,
             image_texts=image_texts,
             recognized=recognized,
-            pack_data=pack_data,
+            classified_packs=classified_packs,
         )
 
     raw = recognized or prompt
@@ -859,6 +902,78 @@ async def process_unified_input(
     return UnifiedInputResponse(kind="chat", recognized_text=recognized, chat=result)
 
 
+async def _authorized_kb_models(
+    db: AsyncSession, settings: Settings, user: UserAccount | None
+) -> list:
+    all_models = list(scan_model_library(settings.knowledge_base_dir).values())
+    if not all_models or not settings.knowledge_access_enabled:
+        return all_models
+    if user is not None and user.role == "admin":
+        return all_models
+    perm = readable_chunk_clause(True, user)
+    allowed_names = set(
+        (
+            await db.scalars(
+                select(SourceDocument.filename)
+                .join(DocumentChunk, DocumentChunk.document_id == SourceDocument.id)
+                .where(perm)
+                .distinct()
+            )
+        ).all()
+    )
+    return [m for m in all_models if m.source_name in allowed_names]
+
+
+async def _oam_clarification_response(
+    *,
+    db: AsyncSession,
+    session_id: str,
+    user_msg_id: str,
+    recognized: str | None,
+    answer: str,
+    identity: str,
+    mode: str,
+    model_location: str = "none",
+    duration_ms: float = 0.0,
+) -> UnifiedInputResponse:
+    bot_msg = Message(session_id=session_id, role="assistant", content=answer, citations=[])
+    db.add(bot_msg)
+    db.add(
+        AuditLog(
+            actor=identity,
+            action="business_skill_activated",
+            resource=session_id,
+            detail={"skill": "oam_pack", "version": "1.0.0", "mode": mode},
+        )
+    )
+    await db.commit()
+    trace_event(
+        "oam_skill_turn",
+        skill_id="oam_pack",
+        mode=mode,
+        status="needs_clarification",
+        model_location=model_location,
+        duration_ms=round(duration_ms, 2),
+        south_devices=0,
+        north_points=0,
+        unmapped_count=0,
+    )
+    return UnifiedInputResponse(
+        kind="chat",
+        recognized_text=recognized,
+        chat=ChatResponse(
+            session_id=session_id,
+            message_id=bot_msg.id,
+            user_message_id=user_msg_id,
+            status="needs_clarification",
+            answer=answer,
+            answer_source="tool",
+            privacy_scope="private",
+            skill_id="oam_pack",
+        ),
+    )
+
+
 async def _process_oam_pack_turn(
     *,
     db: AsyncSession,
@@ -873,8 +988,9 @@ async def _process_oam_pack_turn(
     image_data: list[bytes],
     image_texts: list[str],
     recognized: str | None,
-    pack_data: list[tuple[str, bytes]],
+    classified_packs: list[tuple[str, bytes, str]],
 ) -> UnifiedInputResponse:
+    started_at = time.monotonic()
     decision = await get_rate_limiter(settings).check(identity)
     if not decision.allowed:
         raise RejectedBeforeProcessing(
@@ -888,11 +1004,7 @@ async def _process_oam_pack_turn(
     new_backup: tuple[str, bytes] | None = None
     new_south_models: dict[str, bytes] = {}
 
-    for fname, data in pack_data:
-        try:
-            role = classify_pack_attachment(fname, data)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+    for fname, data, role in classified_packs:
         if role == "oam_backup":
             new_backup = (fname, data)
         elif role == "south_model":
@@ -905,7 +1017,6 @@ async def _process_oam_pack_turn(
         else:
             device_table_files.append((fname, data))
 
-    # Ensure conversation + session context exist
     if not session_id:
         conv = Conversation(user_id=identity)
         db.add(conv)
@@ -915,25 +1026,52 @@ async def _process_oam_pack_turn(
         oam_ctx = OamSessionContext(session_id=session_id, user_id=identity)
         db.add(oam_ctx)
 
+    prev_meta = (
+        dict(oam_ctx.last_plan.get("_meta") or {})
+        if isinstance(oam_ctx.last_plan, dict)
+        else {}
+    )
+
     stored_models: dict[str, str] = {}
     if oam_ctx.south_models_blob:
         try:
             stored_models = json.loads(oam_ctx.south_models_blob.decode("utf-8"))
         except Exception:
             stored_models = {}
+    if new_south_models and prev_meta.get("pending_unmatched_sig"):
+        # Invalidate previous debug-skip signature when uploaded vendor models change
+        prev_meta["pending_unmatched_sig"] = "__invalidated__"
     for fname, mbytes in new_south_models.items():
         stored_models[fname] = base64.b64encode(mbytes).decode("ascii")
     oam_ctx.south_models_blob = json.dumps(stored_models, ensure_ascii=False).encode("utf-8")
 
+    backup_replaced = False
+    backup_info: dict | None = None
     if new_backup is not None:
+        backup_info = inspect_oam_backup(new_backup[1])
+        old_sha = prev_meta.get("backup_sha256")
+        if old_sha and backup_info["backup_sha256"] != old_sha:
+            backup_replaced = True
+            if prev_meta.get("pending_unmatched_sig"):
+                prev_meta["pending_unmatched_sig"] = "__invalidated__"
+            prev_meta["pending_unmatched_count"] = 0
+            if backup_info["logger_esn"] != prev_meta.get("logger_esn"):
+                prev_meta["target_confirmed"] = False
         oam_ctx.base_backup_name, oam_ctx.base_backup_data = new_backup
+        prev_meta["backup_sha256"] = backup_info["backup_sha256"]
+        prev_meta["logger_esn"] = backup_info["logger_esn"]
+
     if north_files:
+        if oam_ctx.north_data is not None and prev_meta.get("pending_unmatched_sig"):
+            prev_meta["pending_unmatched_sig"] = "__invalidated__"
         oam_ctx.north_name, oam_ctx.north_data = north_files[-1]
     elif oam_ctx.north_name and oam_ctx.north_data:
         north_files = [(oam_ctx.north_name, oam_ctx.north_data)]
     oam_ctx.updated_at = utcnow()
 
-    attached_names = [f for f, _ in pack_data] + [u.filename or "image" for u in image_uploads]
+    attached_names = [f for f, _, _ in classified_packs] + [
+        u.filename or "image" for u in image_uploads
+    ]
     user_summary = prompt or f"上传数采E配置资料：{', '.join(attached_names)}"
     if prompt and attached_names:
         user_summary = f"{prompt}\n[附件：{', '.join(attached_names)}]"
@@ -945,31 +1083,206 @@ async def _process_oam_pack_turn(
             message_id=user_msg.id, position=pos, content_type=upload.content_type, data=data
         ))
 
+    # Strict local-only model extractor: NEVER route OAM data to DeepSeek or any remote LLM.
+    llm_extractor = (
+        OpenAICompatibleClient(settings, local=True).extract_oam_json
+        if settings.local_llm_enabled
+        else None
+    )
+
+    previous_plan = (
+        DevicePlan.from_dict(oam_ctx.last_plan)
+        if isinstance(oam_ctx.last_plan, dict) and oam_ctx.last_plan.get("devices")
+        else None
+    )
+    uploaded_models = [
+        compile_south_model(fname, base64.b64decode(b64))
+        for fname, b64 in stored_models.items()
+    ]
+    kb_models = await _authorized_kb_models(db, settings, user)
+
+    wants_point_zip = bool(
+        _OAM_POINT_ZIP_RE.search(prompt)
+        and not oam_ctx.base_backup_data
+        and "还原" not in prompt
+    )
+
+    # Branch 1: Point Pack ZIP (no target backup required) OR missing materials without backup
     if not oam_ctx.base_backup_data:
+        if wants_point_zip:
+            try:
+                plan = await extract_device_plan(
+                    prompt=prompt,
+                    image_texts=image_texts,
+                    device_table_files=device_table_files,
+                    base_devices=[],
+                    base_algo_exists=False,
+                    previous_plan=previous_plan,
+                    llm_extractor=llm_extractor,
+                )
+                build_res = await run_file_work(
+                    "point_table",
+                    settings.point_table_max_in_flight,
+                    lambda: build_point_pack_zip(
+                        plan=plan,
+                        uploaded_models=uploaded_models,
+                        kb_models=kb_models,
+                        north_files=north_files,
+                        prompt=prompt,
+                    ),
+                )
+            except ValueError as exc:
+                oam_ctx.last_plan = {**(oam_ctx.last_plan or {}), "_meta": prev_meta}
+                return await _oam_clarification_response(
+                    db=db,
+                    session_id=session_id,
+                    user_msg_id=user_msg.id,
+                    recognized=recognized,
+                    answer=f"数采E点表包 ZIP 暂缺必要条件：{exc}",
+                    identity=identity,
+                    mode="point_pack_zip",
+                    duration_ms=(time.monotonic() - started_at) * 1000,
+                )
+            oam_ctx.last_plan = {**build_res.plan.to_dict(), "_meta": prev_meta}
+            return await _save_and_return_oam_artifact(
+                db=db,
+                session_id=session_id,
+                user_msg_id=user_msg.id,
+                recognized=recognized,
+                identity=identity,
+                build_res=build_res,
+                model_location=plan.llm_model_location,
+                duration_ms=(time.monotonic() - started_at) * 1000,
+            )
+
+        # No base backup & didn't request Point Pack ZIP: inspect/extract partial materials & ask
+        extracted_desc = ""
+        model_loc = "none"
+        if image_texts or device_table_files or prompt:
+            try:
+                partial_plan = await extract_device_plan(
+                    prompt=prompt,
+                    image_texts=image_texts,
+                    device_table_files=device_table_files,
+                    base_devices=[],
+                    base_algo_exists=False,
+                    previous_plan=previous_plan,
+                    llm_extractor=llm_extractor,
+                )
+                model_loc = partial_plan.llm_model_location
+                oam_ctx.last_plan = {**partial_plan.to_dict(), "_meta": prev_meta}
+                extracted_desc = f"；已识别南向设备 {len(partial_plan.devices)} 台"
+            except ValueError as exc:
+                oam_ctx.last_plan = {**(oam_ctx.last_plan or {}), "_meta": prev_meta}
+                if image_texts and not stored_models and not north_files:
+                    return await _oam_clarification_response(
+                        db=db,
+                        session_id=session_id,
+                        user_msg_id=user_msg.id,
+                        recognized=recognized,
+                        answer=(
+                            f"已接收图片但未能完整解析设备表（{exc}）。"
+                            "请补充清晰的设备清单/型号表 `.xlsx`，"
+                            "以及目标设备的 `OAM_backup_*.tar.gz` 底包（或回复「导出点表 ZIP」）。"
+                        ),
+                        identity=identity,
+                        mode="consultation",
+                        model_location=model_loc,
+                        duration_ms=(time.monotonic() - started_at) * 1000,
+                    )
         cached_parts = []
         if stored_models:
             cached_parts.append(f"南向点表：{', '.join(stored_models.keys())}")
         if oam_ctx.north_name:
             cached_parts.append(f"北向点表：{oam_ctx.north_name}")
-        cached_desc = "；".join(cached_parts) if cached_parts else "已记录设备信息"
+        cached_desc = ("；".join(cached_parts) if cached_parts else "已暂存资料") + extracted_desc
         reply = (
-            f"已接收并暂存（{cached_desc}）。请继续在对话框拖入从目标数采E导出的基础备份包 "
-            "`OAM_backup_*.tar.gz`（含证书和通道配置），收到后即可直接生成可导入的新配置包。"
+            f"已接收并暂存（{cached_desc}）。请继续在对话框发送目标数采 E 导出的基础备份包 "
+            "`OAM_backup_*.tar.gz`（含证书和通道配置）并确认目标设备；"
+            "如果只需要不含底包的点位移植包，可直接回复 **「导出点表 ZIP」**。"
         )
-        bot_msg = Message(session_id=session_id, role="assistant", content=reply, citations=[])
-        db.add(bot_msg)
-        await db.commit()
-        return UnifiedInputResponse(
-            kind="chat",
-            recognized_text=recognized,
-            chat=ChatResponse(
+        return await _oam_clarification_response(
+            db=db,
+            session_id=session_id,
+            user_msg_id=user_msg.id,
+            recognized=recognized,
+            answer=reply,
+            identity=identity,
+            mode="consultation",
+            model_location=model_loc,
+            duration_ms=(time.monotonic() - started_at) * 1000,
+        )
+
+    # Branch 2: Base backup exists -> enforce target confirmation & ESN match gate
+    if backup_info is None:
+        backup_info = inspect_oam_backup(oam_ctx.base_backup_data)
+
+    m_wanted_esn = re.search(
+        r"(?:目标\s*(?:ESN|SN)|数采(?:器)?\s*(?:ESN|SN))\s*[:：]?\s*([A-Z0-9_-]{6,32})"
+        r"|\b(CLD[A-Z0-9]{6,24})\b",
+        prompt,
+        re.IGNORECASE,
+    )
+    if m_wanted_esn:
+        wanted_esn = (m_wanted_esn.group(1) or m_wanted_esn.group(2) or "").strip()
+        if wanted_esn and wanted_esn.upper() != backup_info["logger_esn"].upper():
+            oam_ctx.last_plan = {**(oam_ctx.last_plan or {}), "_meta": prev_meta}
+            return await _oam_clarification_response(
+                db=db,
                 session_id=session_id,
-                message_id=bot_msg.id,
-                user_message_id=user_msg.id,
-                status="needs_clarification",
-                answer=reply,
-                answer_source="tool",
-            ),
+                user_msg_id=user_msg.id,
+                recognized=recognized,
+                answer=(
+                    f"目标数采器标识不匹配，已阻断生成正式包：\n"
+                    f"- 你指定的目标 ESN：`{wanted_esn}`\n"
+                    f"- 当前底包内 ESN：`{backup_info['logger_esn']}`\n\n"
+                    "请上传属于目标设备的 `OAM_backup_*.tar.gz` 后再试。"
+                ),
+                identity=identity,
+                mode="oam_formal",
+                duration_ms=(time.monotonic() - started_at) * 1000,
+            )
+
+    explicit_confirm = bool(
+        _OAM_EXPLICIT_ACTION_RE.search(prompt) or OAM_FOLLOWUP_PATTERN.search(prompt)
+    )
+    candidate_question = bool(_OAM_CANDIDATE_RE.search(prompt))
+    if new_backup is not None:
+        target_confirmed = (
+            not candidate_question
+            and bool(prompt.strip())
+            and (
+                explicit_confirm
+                or not backup_replaced
+                or "目标" in prompt
+            )
+        )
+    elif prev_meta.get("target_confirmed") is False:
+        target_confirmed = not candidate_question and explicit_confirm
+    else:
+        target_confirmed = not candidate_question
+    prev_meta["target_confirmed"] = target_confirmed
+
+    if not target_confirmed:
+        oam_ctx.last_plan = {**(oam_ctx.last_plan or {}), "_meta": prev_meta}
+        ch_desc = "、".join(backup_info["north_channels"]) or "无"
+        busi_label = backup_info["busi_name"] or "未命名"
+        reply = (
+            "已解析候选备份包，请先确认目标设备归属后再生成正式还原包：\n"
+            f"- **数采器 ESN**：`{backup_info['logger_esn']}`（名称：{busi_label}）\n"
+            f"- **原南向设备**：{backup_info['south_count']} 台，**北向通道**：{ch_desc}\n\n"
+            "确认该备份包属于目标设备后，请回复 **「确认目标底包，按此生成」**"
+            "（可同时说明设备或点表修改要求）。"
+        )
+        return await _oam_clarification_response(
+            db=db,
+            session_id=session_id,
+            user_msg_id=user_msg.id,
+            recognized=recognized,
+            answer=reply,
+            identity=identity,
+            mode="oam_formal",
+            duration_ms=(time.monotonic() - started_at) * 1000,
         )
 
     # Extract base devices & algo status from stored backup
@@ -979,17 +1292,15 @@ async def _process_oam_pack_turn(
         base_devices = ET.fromstring(south_raw).findall("Tag")
         base_algo_exists = "backup/algo_yaml/XN.yaml" in idx
 
-    previous_plan = (
-        DevicePlan.from_dict(oam_ctx.last_plan)
-        if isinstance(oam_ctx.last_plan, dict) and oam_ctx.last_plan.get("devices")
-        else None
+    allow_debug_skip = bool(
+        re.search(r"(?:确认|同意|允许).{0,10}(?:跳过|联调)|生成联调包|按联调包导出", prompt)
     )
-
-    llm_extractor = None
-    if settings.public_chat_enabled or settings.llm_enabled:
-        llm_extractor = OpenAICompatibleClient(settings, local=False).extract_oam_json
-    elif settings.local_llm_enabled:
-        llm_extractor = OpenAICompatibleClient(settings, local=True).extract_oam_json
+    delivery_mode = "oam_debug" if allow_debug_skip else "oam_formal"
+    if backup_replaced and allow_debug_skip:
+        # Replacing the base backup invalidates any prior debug-skip acceptance.
+        expected_sig = "__invalidated_by_backup_change__"
+    else:
+        expected_sig = prev_meta.get("pending_unmatched_sig")
 
     try:
         plan = await extract_device_plan(
@@ -1001,11 +1312,6 @@ async def _process_oam_pack_turn(
             previous_plan=previous_plan,
             llm_extractor=llm_extractor,
         )
-        uploaded_models = [
-            compile_south_model(fname, base64.b64decode(b64))
-            for fname, b64 in stored_models.items()
-        ]
-        kb_models = list(scan_model_library(settings.knowledge_base_dir).values())
         build_res = await run_file_work(
             "point_table",
             settings.point_table_max_in_flight,
@@ -1017,31 +1323,66 @@ async def _process_oam_pack_turn(
                 kb_models=kb_models,
                 north_files=north_files,
                 prompt=prompt,
+                delivery_mode=delivery_mode,
+                allow_debug_skip=allow_debug_skip,
+                expected_unmatched_sig=expected_sig,
             ),
         )
     except ValueError as exc:
-        bot_msg = Message(
+        oam_ctx.last_plan = {**(oam_ctx.last_plan or {}), "_meta": prev_meta}
+        return await _oam_clarification_response(
+            db=db,
             session_id=session_id,
-            role="assistant",
-            content=f"数采E配置包解析受阻：{exc}",
-            citations=[],
-        )
-        db.add(bot_msg)
-        await db.commit()
-        return UnifiedInputResponse(
-            kind="chat",
-            recognized_text=recognized,
-            chat=ChatResponse(
-                session_id=session_id,
-                message_id=bot_msg.id,
-                user_message_id=user_msg.id,
-                status="needs_clarification",
-                answer=bot_msg.content,
-                answer_source="tool",
-            ),
+            user_msg_id=user_msg.id,
+            recognized=recognized,
+            answer=f"数采E配置包校验/解析受阻：{exc}",
+            identity=identity,
+            mode=delivery_mode,
+            duration_ms=(time.monotonic() - started_at) * 1000,
         )
 
-    oam_ctx.last_plan = build_res.plan.to_dict()
+    if build_res.blocked:
+        prev_meta["pending_unmatched_sig"] = build_res.unmatched_signature
+        prev_meta["pending_unmatched_count"] = len(build_res.unmatched_details)
+        oam_ctx.last_plan = {**build_res.plan.to_dict(), "_meta": prev_meta}
+        return await _oam_clarification_response(
+            db=db,
+            session_id=session_id,
+            user_msg_id=user_msg.id,
+            recognized=recognized,
+            answer=build_res.reply_markdown,
+            identity=identity,
+            mode=delivery_mode,
+            model_location=plan.llm_model_location,
+            duration_ms=(time.monotonic() - started_at) * 1000,
+        )
+
+    prev_meta["pending_unmatched_sig"] = None
+    prev_meta["pending_unmatched_count"] = 0
+    oam_ctx.last_plan = {**build_res.plan.to_dict(), "_meta": prev_meta}
+    return await _save_and_return_oam_artifact(
+        db=db,
+        session_id=session_id,
+        user_msg_id=user_msg.id,
+        recognized=recognized,
+        identity=identity,
+        build_res=build_res,
+        model_location=plan.llm_model_location,
+        duration_ms=(time.monotonic() - started_at) * 1000,
+    )
+
+
+async def _save_and_return_oam_artifact(
+    *,
+    db: AsyncSession,
+    session_id: str,
+    user_msg_id: str,
+    recognized: str | None,
+    identity: str,
+    build_res,
+    model_location: str,
+    duration_ms: float,
+) -> UnifiedInputResponse:
     bot_msg = Message(
         session_id=session_id,
         role="assistant",
@@ -1060,18 +1401,34 @@ async def _process_oam_pack_turn(
         data=build_res.tar_bytes,
     )
     db.add(artifact)
+    db.add(
+        AuditLog(
+            actor=identity,
+            action="business_skill_activated",
+            resource=session_id,
+            detail={"skill": "oam_pack", "version": "1.0.0", "mode": build_res.delivery_type},
+        )
+    )
     await db.commit()
+    north_points = sum((build_res.summary.get("north_counts") or {}).values())
     trace_event(
-        "oam_pack_built",
+        "oam_skill_turn",
+        skill_id="oam_pack",
+        mode=build_res.delivery_type,
+        status="completed",
+        model_location=model_location,
+        duration_ms=round(duration_ms, 2),
         south_devices=build_res.summary.get("south_devices", 0),
-        north_channels=len(build_res.summary.get("north_counts") or {}),
-        size_bytes=len(build_res.tar_bytes),
+        north_points=north_points,
+        unmapped_count=build_res.summary.get("unmapped_count", 0),
     )
     pkg_view = GeneratedPackageView(
         id=artifact.id,
         filename=artifact.filename,
         size_bytes=artifact.size_bytes,
         download_url=f"/oam-packages/{artifact.id}",
+        package_type=build_res.delivery_type,
+        label=str(build_res.summary.get("label") or ""),
     )
     return UnifiedInputResponse(
         kind="chat",
@@ -1079,10 +1436,12 @@ async def _process_oam_pack_turn(
         chat=ChatResponse(
             session_id=session_id,
             message_id=bot_msg.id,
-            user_message_id=user_msg.id,
+            user_message_id=user_msg_id,
             status="completed",
             answer=build_res.reply_markdown,
             answer_source="tool",
+            privacy_scope="private",
+            skill_id="oam_pack",
             package=pkg_view,
         ),
     )
@@ -1196,15 +1555,22 @@ async def get_session(
             OamPackageArtifact.message_id,
             OamPackageArtifact.filename,
             OamPackageArtifact.size_bytes,
+            OamPackageArtifact.summary,
         ).where(OamPackageArtifact.message_id.in_(msg_ids))
         .order_by(OamPackageArtifact.created_at))).all()
-        for pkg_id, message_id, fname, sz in pkg_rows:
+        for pkg_id, message_id, fname, sz, pkg_summary in pkg_rows:
+            meta_summary = pkg_summary or {}
+            pkg_type = str(meta_summary.get("delivery_type") or (
+                "point_pack_zip" if fname.lower().endswith(".zip") else "oam_formal"
+            ))
             packages.setdefault(message_id, []).append(
                 GeneratedPackageView(
                     id=pkg_id,
                     filename=fname,
                     size_bytes=sz,
                     download_url=f"/oam-packages/{pkg_id}",
+                    package_type=pkg_type,
+                    label=str(meta_summary.get("label") or ""),
                 )
             )
     return SessionResponse(
@@ -1236,12 +1602,15 @@ async def download_oam_package(
     )
     if not artifact:
         raise HTTPException(404, "配置包不存在")
+    is_zip = artifact.filename.lower().endswith(".zip")
+    media_type = "application/zip" if is_zip else "application/gzip"
+    fallback_name = "SmartLoggerE_point_pack.zip" if is_zip else "OAM_backup.tar.gz"
     return Response(
         artifact.data,
-        media_type="application/gzip",
+        media_type=media_type,
         headers={
             "Content-Disposition": (
-                "attachment; filename=\"OAM_backup.tar.gz\"; filename*=UTF-8''"
+                f"attachment; filename=\"{fallback_name}\"; filename*=UTF-8''"
                 + quote(artifact.filename)
             ),
             "Cache-Control": "no-store",

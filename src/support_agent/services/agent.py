@@ -20,7 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings, get_settings
-from ..models import AuditLog, Conversation, Message, MessageImage, UserAccount
+from ..models import (
+    AuditLog,
+    Conversation,
+    Message,
+    MessageImage,
+    OamSessionContext,
+    UserAccount,
+)
 from ..observability import trace_event
 from ..schemas import (
     AnswerSource,
@@ -40,7 +47,7 @@ from .agent_loop import (
     run_agent_loop,
 )
 from .business_skills import instructions, issue_state, select_skill, starts_issue
-from .engineering_intents import plan_engineering
+from .engineering_intents import parse_capacity_calc, plan_engineering
 from .evidence import prepare_evidence_context
 from .general_questions import app_answer, general_question, must_stay_local, requires_knowledge
 from .industry import describe_facets
@@ -211,6 +218,88 @@ class TurnOutcome:
     skill_id: str | None = None
 
 
+_PV_DOMAIN_RE = re.compile(
+    r"光伏|逆变器|数采|采集器|iCleanLogger|SmartLogger|电表|电网|电站|并网|台区|"
+    r"主站|调度|发电量|日电量|总电量|有功|无功|点表|寄存器|Modbus|104|IEC\s*104|"
+    r"遥测|遥信|遥控|遥调|IOA|AGC|AVC|群调|算法|XN\.yaml|sgcc|品质位|"
+    r"通道|tls|ssl|国密|tongsuo|报文|日志|通讯|通信|告警|故障|"
+    r"国密棒|采集棒|MThings|SSCOM|02-DEVICE|15-TABLE|01-INFO|AT\+QIOPEN|"
+    r"AA08-DOMAIN|Debug05|HC32F467|J-Link",
+    re.IGNORECASE,
+)
+_REALTIME_TRIVIA_RE = re.compile(r"场均|比分|赛季|nba|今天天气|股价", re.IGNORECASE)
+
+
+def _low_evidence_fallback(
+    text: str, hits: list[SearchHit], default_answer: str | None = None
+) -> str:
+    weak_hits = [hit for hit in hits if hit.score >= 0.15][:2]
+    if not _PV_DOMAIN_RE.search(text):
+        if default_answer is not None:
+            return default_answer
+        return (
+            "资料不足以确定答案；公开检索未配置、无安全搜索词或未找到可核对的结果。"
+            + (
+                "请补充最后采集时间、设备本机读数、采集器在线状态和通信方式；"
+                "需要该厂家型号的协议或经核实的处理记录。"
+                if any(term in text for term in ("不刷新", "不更新", "没数据", "无数据"))
+                else ""
+            )
+        )
+
+    lines = [
+        "⚠️ **提示：本地知识库暂未命中完整确切的专项答案**，"
+        "以下仅整理弱关联资料片段与通用排查方向供参考，"
+        "**不一定完全适用于当前型号、固件或现场调度版本，请结合现场实际核实**："
+    ]
+    if weak_hits:
+        lines.append("")
+        lines.append("### 弱关联资料线索（分值未达确切门槛，仅供参考）")
+        for hit in weak_hits:
+            excerpt = " ".join(hit.chunk.content.split())[:160]
+            lines.append(
+                f"- `{hit.document.filename}`（相关度 `{hit.score:.2f}`）：{excerpt}…"
+            )
+
+    hints: list[str] = []
+    lower = text.lower()
+    if any(k in lower for k in ("tls", "ssl", "handshake", "国密", "tongsuo", "通道", "2404")):
+        hints.append(
+            "**通道与国密握手**：核对主从通道 IP/端口、证书/私钥与加密套件设置，"
+            "确认对端调度前置机白名单已放行后再测握手与 104 激活帧。"
+        )
+    if any(k in lower for k in ("品质位", "置0", "置 0", "跳", "104", "报文", "日志")):
+        hints.append(
+            "**品质位与数据跳变**：优先检查数采运行日志（`[IEC104]`/`[ALM]`）与南向"
+            "串口收发状态；若串口超时或点号映射/倍率错位，数据可能周期置 0 或打上无效品质位。"
+        )
+    if any(k in lower for k in ("agc", "avc", "群调", "遥调", "遥控", "算法", "xn", "没动")):
+        hints.append(
+            "**群调与遥调控制**：核对 `AlgoCtrlEnable`、算法版本与配置文件对应关系，"
+            "确认单机控制绑定的是可写遥调点（`Type=7`）而非只读遥测，修改算法后需重启生效。"
+        )
+    if any(k in lower for k in ("点表", "搜", "添加", "型号", "倍率", "单位", "定义缺失")):
+        hints.append(
+            "**选点与型号核对**：区分全站内置点（`255` 设备）与单台逆变器设备点；"
+            "同一信号可能因单位（kW/MW、V/kV）和版本命名不同而需按语义别名与增益核对。"
+        )
+    if not hints or any(
+        k in text for k in ("不刷新", "不更新", "没数据", "无数据", "通信", "通讯")
+    ):
+        hints.append(
+            "**通用只读核查**：对比同一时刻设备本机读数、采集器侧读取值与主站侧显示值，"
+            "排查串口参数（波特率/校验位/从站地址）、最近采集时间及点表映射。"
+        )
+
+    lines.append("")
+    lines.append("### 宽泛核查方向（仅供参考，不作为定论）")
+    for idx, item in enumerate(hints[:3], 1):
+        lines.append(f"{idx}. {item}")
+    lines.append("")
+    lines.append("如能补充**设备型号、固件版本、完整报错日志或相关截图**，可进一步精准定位。")
+    return "\n".join(lines)
+
+
 class SupportAgent:
     """协调会话、Agent Loop、工具、RAG、模型调用和消息持久化。"""
 
@@ -253,6 +342,15 @@ class SupportAgent:
         models = [self.local_llm]
         if allow_approved_remote and self.settings.approved_remote_payloads is not None:
             models.append(self.llm)
+        elif (
+            allow_approved_remote
+            and self.settings.approved_remote_payloads is None
+            and not self.settings.auto_public_chat
+            and not self.local_llm.enabled
+            and self.llm.enabled
+            and not must_stay_local(question)
+        ):
+            models.append(self.llm)
         for model in models:
             if model.enabled:
                 try:
@@ -267,7 +365,9 @@ class SupportAgent:
                             retryable=exc.retryable,
                         )
                 else:
-                    return TurnOutcome("completed", answer, "general")
+                    return TurnOutcome(
+                        "completed", answer, "general" if model.local else "general_remote"
+                    )
         return TurnOutcome(
             "degraded", "当前实例未启用可用于这条通用问题的生成模型。"
             "我可以回答应用功能和模型配置、做简单计算，并根据光伏资料协助排查。", "general",
@@ -390,15 +490,7 @@ class SupportAgent:
                 pass
         return TurnOutcome(
             status="failed",
-            answer=(
-                "资料不足以确定答案；公开检索未配置、无安全搜索词或未找到可核对的结果。"
-                + (
-                    "请补充最后采集时间、设备本机读数、采集器在线状态和通信方式；"
-                    "需要该厂家型号的协议或经核实的处理记录。"
-                    if any(term in text for term in ("不刷新", "不更新", "没数据", "无数据"))
-                    else ""
-                )
-            ),
+            answer=_low_evidence_fallback(text, hits),
             answer_source="policy",
             privacy_scope="private",
         )
@@ -709,15 +801,55 @@ class SupportAgent:
                 max_rounds=2,
             )
             success = any(record.ok for record in result.tool_calls)
+            answer = result.answer
+            if plan.name == "calculator" and success and (cap := parse_capacity_calc(text)):
+                rated, unit_label, breakdown, factor, _ = cap
+                apparent_unit = "MVA" if unit_label == "MW" else "kVA"
+                val = result.tool_calls[0].output
+                try:
+                    num_str = f"{float(val):g}"
+                except (TypeError, ValueError):
+                    num_str = str(val)
+                if factor is not None:
+                    answer = (
+                        f"额定总有功功率：{rated:g} {unit_label}（{breakdown}）；"
+                        f"按 {factor:g} 倍视在功率计算结果：{num_str} {apparent_unit}。"
+                    )
+                else:
+                    answer = f"额定总有功功率：{num_str} {unit_label}（{breakdown}）。"
             return TurnOutcome(
                 status="completed" if success else "needs_clarification",
-                answer=result.answer,
+                answer=answer,
                 answer_source="tool" if success else "policy",
                 loop=result,
                 next_action=plan.name if not success else None,
             )
 
         skill = select_skill(text)
+        if skill and skill.identifier == "oam_pack":
+            instructions(skill.identifier)
+            return TurnOutcome(
+                status="completed",
+                answer_source="policy",
+                privacy_scope="private",
+                skill_id=skill.identifier,
+                answer=(
+                    "数采 E（SmartLogger E）接入与改包咨询：\n\n"
+                    "1. **请直接在聊天框上传或发送手头资料**：\n"
+                    "   - 目标设备的 `OAM_backup_*.tar.gz` 基础备份包（含证书与通道配置）；\n"
+                    "   - 南向设备清单（Excel/CSV、设备截图或文字说明台数/型号/通讯地址/ESN）；\n"
+                    "   - 可选：南向厂家点表 `.xlsx` 与北向 104 调度点表 `.xlsx`/`.csv`。\n"
+                    "2. **支持的四种交付模式**：\n"
+                    "   - **接入咨询**（当前模式）：梳理所需资料、关键规则与待确认项；\n"
+                    "   - **点表 ZIP**：无目标底包或只需点位移植时，"
+                    "附带设备与点表并说明「导出点表 ZIP」；\n"
+                    "   - **OAM 正式还原包**：确认目标底包归属且全部关键点位零缺项后"
+                    "输出可还原 `.tar.gz`；\n"
+                    "   - **OAM 联调包**：若存在非控制类未匹配点，"
+                    "在确认跳过清单后生成带「联调」标记的 `.tar.gz`。\n"
+                    "3. **下一步**：请将上述文件或设备信息直接发送到当前对话即可开始核对或出包。"
+                ),
+            )
         if skill and skill.identifier == "point_table":
             # Load the packaged workflow, then dispatch the existing authenticated editor.
             instructions(skill.identifier)
@@ -754,12 +886,23 @@ class SupportAgent:
         if self.settings.privacy_routing_enabled and not _local_tool_request(text):
             retrieval, contextual_question = conversation_context(question, history, self.settings)
             turn = await self._privacy_knowledge_turn(retrieval, contextual_question)
+            can_remote_general = (
+                not self.local_llm.enabled
+                and self.llm.enabled
+                and self.settings.approved_remote_payloads is None
+                and not self.settings.auto_public_chat
+                and not must_stay_local(question)
+            )
             if (
-                turn.status == "failed" and self.local_llm.enabled
+                turn.status == "failed"
+                and (self.local_llm.enabled or can_remote_general)
                 and not requires_knowledge(retrieval)
+                and not _PV_DOMAIN_RE.search(retrieval)
+                and not _REALTIME_TRIVIA_RE.search(question)
             ):
                 return await self._general_turn(
-                    question, history, public_candidate=public_candidate,
+                    question, history, allow_approved_remote=can_remote_general,
+                    public_candidate=public_candidate,
                 )
             return turn
 
@@ -830,7 +973,7 @@ class SupportAgent:
                 outcome.confirmation_record = record
         elif searched and not hits:
             # 检索过但没有任何依据时，服务端覆盖模型的话术，避免它凭记忆作答。
-            outcome.answer = NO_EVIDENCE_ANSWER
+            outcome.answer = _low_evidence_fallback(text, hits, default_answer=NO_EVIDENCE_ANSWER)
             outcome.status = "failed"
             outcome.answer_source = "policy"
         elif citations:
@@ -931,6 +1074,8 @@ class SupportAgent:
             return await self.save_quiz(text, quiz_result, session_id, user_id, quiz_scope)
 
         conversation = await self._conversation(session_id, user_id)
+        if await self.db.get(OamSessionContext, conversation.id) is not None:
+            has_attachments = True
         # 历史必须在写入本轮用户消息之前读取，否则本轮问题会在上下文里出现两次。
         history = await self._history(conversation.id)
         new_issue = starts_issue(text, history)

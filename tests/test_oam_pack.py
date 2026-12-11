@@ -4,12 +4,24 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import tarfile
 import xml.etree.ElementTree as ET
 import zipfile
+from unittest.mock import AsyncMock
 from xml.sax.saxutils import escape
 
+import pytest
+from sqlalchemy import func, select
+
+from support_agent.config import Settings, get_settings
+from support_agent.main import app
+from support_agent.models import AuditLog, OamPackageArtifact, OamSessionContext, UserAccount
+from support_agent.services.auth import hash_password
+from support_agent.services.business_skills import instructions, select_skill
+from support_agent.services.llm import OpenAICompatibleClient
 from support_agent.services.oam_models import compile_south_model
+from support_agent.services.oam_pack import validate_south_intervals
 
 
 def _make_xlsx(sheets: list[tuple[str, list[list[object]]]]) -> bytes:
@@ -682,3 +694,519 @@ async def test_multiline_ocr_device_screenshot_builds_exact_11_devices(client, m
         assert [t.findtext("ESN") for t in tags] == [
             "11", "12", "13", "21", "22", "23", "41", "31", "32", "51", "52"
         ]
+
+
+async def test_oam_privacy_routing_never_calls_remote_across_qwen_states(
+    client, db_session, monkeypatch, caplog
+):
+    main = __import__("support_agent.main", fromlist=["*"])
+    caplog.set_level(logging.INFO)
+    marker = "SYNTHETIC_PRIVATE_SITE_99"
+    monkeypatch.setattr(
+        main,
+        "recognize_image",
+        lambda _data: f"站点名称:{marker}\n未知设备表格式\n备注:待人工确认",
+    )
+
+    remote_calls = 0
+
+    async def fake_extract_oam(self, system_prompt: str, user_text: str):
+        if not self.local:
+            nonlocal remote_calls
+            remote_calls += 1
+            raise AssertionError("数采E路径严禁调用 DeepSeek 远程模型")
+        mode = fake_extract_oam.mode
+        if mode == "timeout":
+            raise TimeoutError("local qwen timeout")
+        if mode == "ok":
+            return {
+                "devices": [
+                    {"order": 1, "name": "NB01", "address": 1, "power_kw": 100, "model": "5.0"}
+                ],
+                "target_count": 1,
+            }
+        return None
+
+    fake_extract_oam.mode = "ok"
+    monkeypatch.setattr(OpenAICompatibleClient, "extract_oam_json", fake_extract_oam)
+
+    # Case 1 & 3: remote enabled + local Qwen healthy / timeout
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None,
+        auth_enabled=False,
+        privacy_routing_enabled=True,
+        approved_remote_payloads=(),
+        auto_public_chat=True,
+        llm_base_url="https://api.deepseek.com",
+        llm_api_key="fake-ds",
+        llm_model="deepseek-chat",
+        local_llm_base_url="http://127.0.0.1:8001/v1",
+        local_llm_model="qwen3-8b",
+    )
+
+    r_ok = await client.post(
+        "/input",
+        data={"message": "按这张数采E现场截图先提取资料"},
+        files=[("files", ("site_cap.png", b"png", "image/png"))],
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["chat"]["status"] == "needs_clarification"
+    assert r_ok.json()["chat"]["privacy_scope"] == "private"
+    assert r_ok.json()["chat"]["skill_id"] == "oam_pack"
+
+    fake_extract_oam.mode = "timeout"
+    r_timeout = await client.post(
+        "/input",
+        data={"message": "按这张数采E现场截图继续提取"},
+        files=[("files", ("site_cap.png", b"png", "image/png"))],
+    )
+    assert r_timeout.status_code == 200
+    assert r_timeout.json()["chat"]["status"] == "needs_clarification"
+    assert r_timeout.json()["chat"]["privacy_scope"] == "private"
+
+    # Case 2: local Qwen missing/unavailable while remote DeepSeek configured
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None,
+        auth_enabled=False,
+        privacy_routing_enabled=True,
+        allow_remote_llm=True,
+        approved_remote_payloads=("a" * 64,),
+        llm_base_url="https://api.deepseek.com",
+        llm_api_key="fake-ds",
+        llm_model="deepseek-chat",
+        local_llm_base_url=None,
+        local_llm_model=None,
+    )
+    r_nolocal = await client.post(
+        "/input",
+        data={"message": "按这张数采E现场截图继续补充"},
+        files=[("files", ("site_cap.png", b"png", "image/png"))],
+    )
+    assert r_nolocal.status_code == 200
+    assert r_nolocal.json()["chat"]["status"] == "needs_clarification"
+    assert remote_calls == 0
+    assert marker not in caplog.text
+
+    # Standalone public question still routes to DeepSeek normally when auth + public_chat enabled
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None,
+        auth_enabled=True,
+        confirmation_secret="test-secret-pub-0123456789",
+        privacy_routing_enabled=True,
+        approved_remote_payloads=(),
+        auto_public_chat=True,
+        llm_base_url="https://api.deepseek.com",
+        llm_api_key="fake-ds",
+        llm_model="deepseek-chat",
+        local_llm_base_url="http://127.0.0.1:8001/v1",
+        local_llm_model="qwen3-8b",
+    )
+    db_session.add(
+        UserAccount(username="pubuser", password_hash=hash_password("pass-pub-123"), role="user")
+    )
+    await db_session.commit()
+    pub_login = await client.post(
+        "/auth/login", json={"username": "pubuser", "password": "pass-pub-123"}
+    )
+    pub_headers = {"X-CSRF-Token": pub_login.json()["csrf_token"]}
+    monkeypatch.setattr(OpenAICompatibleClient, "classify_public", AsyncMock(return_value=True))
+
+    async def fake_answer_general(self, question: str, history=None, *, routed_public=False):
+        assert routed_public and not self.local
+        return "巴黎"
+
+    monkeypatch.setattr(OpenAICompatibleClient, "answer_general", fake_answer_general)
+    pub = await client.post("/input", data={"message": "法国首都是哪里？"}, headers=pub_headers)
+    assert pub.status_code == 200
+    assert pub.json()["chat"]["answer_source"] == "general_remote"
+
+
+async def test_oam_skill_consultation_point_zip_and_false_trigger_guard(client, db_session):
+    assert "四种交付模式" in instructions("oam_pack")
+    assert select_skill("帮我制作北向点表").identifier == "point_table"
+    assert select_skill("数采E告警通信中断怎么排查").identifier == "site_troubleshooting"
+    assert (
+        select_skill("怎么测试数采E北向通道通没通？在ssh连接里面怎么发报文？").identifier
+        == "site_troubleshooting"
+    )
+    assert select_skill("数采E怎么接入？").identifier == "oam_pack"
+
+    # 1. Pure text consultation
+    consult = await client.post("/input", data={"message": "数采E怎么接入？需要什么资料？"})
+    assert consult.status_code == 200
+    c_body = consult.json()["chat"]
+    assert c_body["skill_id"] == "oam_pack"
+    assert c_body["privacy_scope"] == "private"
+    assert c_body["package"] is None
+    assert "点表 ZIP" in c_body["answer"]
+    audits = (
+        await db_session.scalars(
+            select(AuditLog).where(
+                AuditLog.resource == c_body["session_id"],
+                AuditLog.action == "business_skill_activated",
+            )
+        )
+    ).all()
+    assert audits and audits[0].detail["skill"] == "oam_pack"
+
+    # 2. Generic .xlsx upload must NOT accidentally trigger OAM
+    generic_xlsx = _make_xlsx([("月报", [["日期", "电量"], ["2026-12-01", "100"]])])
+    bad_generic = await client.post(
+        "/input",
+        data={"message": "帮我看看这个表格"},
+        files=[("files", ("monthly.xlsx", generic_xlsx, "application/octet-stream"))],
+    )
+    assert bad_generic.status_code == 400
+    assert (await db_session.scalar(select(func.count()).select_from(OamSessionContext))) == 0
+
+    # 3. Point Pack ZIP without base .tar.gz backup
+    dev_table = _make_xlsx(
+        [
+            (
+                "南向设备",
+                [
+                    ["序号", "设备名称", "通讯地址", "额定功率", "设备型号"],
+                    ["1", "NB01", "7", "100", "SUN2000_5.0"],
+                    ["2", "NB02", "8", "100", "SUN2000_5.0"],
+                ],
+            )
+        ]
+    )
+    zip_res = await client.post(
+        "/input",
+        data={"message": "无底包，请按附件导出数采E点表 ZIP"},
+        files=[
+            ("files", ("SUN2000_5.0.xlsx", _huawei_model_xlsx(), "application/octet-stream")),
+            (
+                "files",
+                ("north_chuzhou.xlsx", _chuzhou_north_2dev_xlsx(), "application/octet-stream"),
+            ),
+            ("files", ("devices.xlsx", dev_table, "application/octet-stream")),
+        ],
+    )
+    assert zip_res.status_code == 200
+    z_chat = zip_res.json()["chat"]
+    assert z_chat["skill_id"] == "oam_pack"
+    pkg = z_chat["package"]
+    assert pkg is not None
+    assert pkg["package_type"] == "point_pack_zip"
+    assert pkg["filename"].endswith(".zip")
+
+    dl = await client.get(pkg["download_url"])
+    assert dl.status_code == 200
+    assert dl.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+        assert "south/south_device.xml" in zf.namelist()
+        assert "north/sgcc.yaml" in zf.namelist()
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert manifest["delivery_type"] == "point_pack_zip"
+        assert manifest["south_devices"] == 2
+        assert "verification_report.md" in zf.namelist()
+
+    # 4. Original point_table & site_troubleshooting routes preserved
+    pt = await client.post("/chat", json={"message": "请制作南向点表"})
+    assert pt.json()["next_action"] == "point_table"
+
+
+async def test_formal_pack_gates_debug_pack_and_invalidation(client, db_session):
+    backup_1 = _sample_oam_backup_tar(esn="CLD2611E3R90142TF")
+    backup_2 = _sample_oam_backup_tar(esn="CLD2611E3R99999XX")
+    hw_bytes = _huawei_model_xlsx()
+
+    # (a) Candidate backup without confirm -> blocked
+    cand = await client.post(
+        "/input",
+        data={"message": "先检查一下这个候选底包"},
+        files=[("files", ("cand.tar.gz", backup_1, "application/gzip"))],
+    )
+    assert cand.status_code == 200
+    assert cand.json()["chat"]["status"] == "needs_clarification"
+    assert cand.json()["chat"]["package"] is None
+
+    # (b) Mismatched target ESN -> blocked
+    mismatch = await client.post(
+        "/input",
+        data={"message": "把目标ESN CLD999999999 的包改成1台设备 NB01"},
+        files=[("files", ("base.tar.gz", backup_1, "application/gzip"))],
+    )
+    assert mismatch.status_code == 200
+    assert mismatch.json()["chat"]["status"] == "needs_clarification"
+    assert mismatch.json()["chat"]["package"] is None
+
+    # (c) Unmatched non-control North point -> formal pack blocked, 0 artifacts stored
+    north_unmatched = _make_xlsx(
+        [
+            (
+                "遥测数据点表",
+                [["", "点号", "信号名称", "单位"], ["全站", "0", "神秘未定义遥测点", "kW"]],
+            ),
+            ("遥信数据点表", [["", "点号", "信号名称"], ["全站", "3", "AGC运行状态"]]),
+        ]
+    )
+    dev_table = _make_xlsx(
+        [
+            (
+                "南向设备",
+                [
+                    ["序号", "设备名称", "通讯地址", "额定功率", "型号"],
+                    ["1", "NB01", "7", "100", "5.0"],
+                ],
+            )
+        ]
+    )
+    blocked = await client.post(
+        "/input",
+        data={"message": "按附带北向主站点表出包"},
+        files=[
+            ("files", ("base.tar.gz", backup_1, "application/gzip")),
+            ("files", ("SUN2000_5.0.xlsx", hw_bytes, "application/octet-stream")),
+            ("files", ("north_bad.xlsx", north_unmatched, "application/octet-stream")),
+            ("files", ("devices.xlsx", dev_table, "application/octet-stream")),
+        ],
+    )
+    assert blocked.status_code == 200
+    b_chat = blocked.json()["chat"]
+    assert b_chat["status"] == "needs_clarification"
+    assert b_chat["package"] is None
+    assert "神秘未定义遥测点" in b_chat["answer"]
+    assert (await db_session.scalar(select(func.count()).select_from(OamPackageArtifact))) == 0
+
+    # (d) Confirm skipping non-control points -> generates OAM 联调包
+    dbg = await client.post(
+        "/input",
+        data={"session_id": b_chat["session_id"], "message": "确认跳过以上缺项生成联调包"},
+    )
+    assert dbg.status_code == 200
+    d_chat = dbg.json()["chat"]
+    assert d_chat["status"] == "completed"
+    assert d_chat["package"] is not None
+    assert d_chat["package"]["package_type"] == "oam_debug"
+    assert "_联调_" in d_chat["package"]["filename"]
+
+    # (e) Replacing base backup invalidates prior debug confirmation
+    reupload = await client.post(
+        "/input",
+        data={"session_id": b_chat["session_id"], "message": "确认跳过以上缺项生成联调包"},
+        files=[("files", ("new_base.tar.gz", backup_2, "application/gzip"))],
+    )
+    assert reupload.status_code == 200
+    assert reupload.json()["chat"]["status"] == "needs_clarification"
+    assert reupload.json()["chat"]["package"] is None
+
+    # (f1) Unmatched control point (遥控/遥调) -> hard-blocked even with debug confirmation
+    north_bad_ctrl = _make_xlsx(
+        [
+            ("遥测数据点表", [["", "点号", "信号名称"], ["全站", "0", "A相电压"]]),
+            ("遥调数据点表", [["", "点号", "信号名称"], ["全站", "0", "不存在的控制遥调点"]]),
+        ]
+    )
+    ctrl_block = await client.post(
+        "/input",
+        data={"message": "按附带表生成联调包，确认跳过缺项"},
+        files=[
+            ("files", ("base.tar.gz", backup_1, "application/gzip")),
+            ("files", ("SUN2000_5.0.xlsx", hw_bytes, "application/octet-stream")),
+            ("files", ("north_ctrl_bad.xlsx", north_bad_ctrl, "application/octet-stream")),
+            ("files", ("devices.xlsx", dev_table, "application/octet-stream")),
+        ],
+    )
+    assert ctrl_block.status_code == 200
+    assert ctrl_block.json()["chat"]["status"] == "needs_clarification"
+    assert ctrl_block.json()["chat"]["package"] is None
+    assert "控制类未匹配" in ctrl_block.json()["chat"]["answer"]
+
+    # (f2) Duplicate IOA in same channel -> hard-blocked
+    north_dup_ioa = _make_xlsx(
+        [
+            (
+                "遥测数据点表",
+                [
+                    ["", "点号", "信号名称", "单位"],
+                    ["#1逆变器", "20", "#1逆变器A相电压", "kV"],
+                    ["#1逆变器", "20", "#1逆变器B相电压", "kV"],
+                ],
+            )
+        ]
+    )
+    dup_block = await client.post(
+        "/input",
+        data={"message": "按附带北向出包"},
+        files=[
+            ("files", ("base.tar.gz", backup_1, "application/gzip")),
+            ("files", ("SUN2000_5.0.xlsx", hw_bytes, "application/octet-stream")),
+            ("files", ("north_dup.xlsx", north_dup_ioa, "application/octet-stream")),
+            ("files", ("devices.xlsx", dev_table, "application/octet-stream")),
+        ],
+    )
+    assert dup_block.status_code == 200
+    assert dup_block.json()["chat"]["status"] == "needs_clarification"
+    assert dup_block.json()["chat"]["package"] is None
+    assert "重复 104 地址" in dup_block.json()["chat"]["answer"]
+
+    # (f3) Read-only telemetry point misconfigured as PCtrl without writable Type=7 -> blocked
+    broken_ctrl_xlsx = _make_xlsx(
+        [
+            (
+                "SG_BROKEN版本",
+                [
+                    [
+                        "设备类型", "设备型号", "协议类型", "接口协议版本",
+                        "协议版本号", "厂商名称", "是否为遥测告警",
+                    ],
+                    ["组串式逆变器", "SG_BROKEN", "MODBUS", "1.0", "V1.0", "阳光电源", "1"],
+                ],
+            ),
+            (
+                "SG_BROKEN信息点表",
+                [
+                    [
+                        "信号名称", "功能类型", "数据类型", "单位", "增益", "地址",
+                        "寄存器个数", "是否持久化", "备注信息", "偏移量",
+                        "是否有别名", "别名", "BIT",
+                    ],
+                    _pt("A相电压", "遥测", "UINT16", "V", "10.0", "35015", "1", "1"),
+                    _pt("有功功率", "遥测", "INT32", "kW", "1000.0", "35021", "2", "1"),
+                    _pt("限功率实际值", "遥测", "UINT32", "kW", "10.0", "45038", "2", "0"),
+                ],
+            ),
+            (
+                "SG_BROKEN告警点表",
+                [
+                    [
+                        "父告警名称", "子告警名称", "告警ID", "原因ID",
+                        "告警级别", "告警类型", "寄存器地址", "bit位",
+                    ],
+                    ["设备通信中断", "设备通信中断", "65534", "1", "重要", "自检", "65534", "N/A"],
+                ],
+            ),
+        ]
+    )
+    ro_ctrl = await client.post(
+        "/input",
+        data={"message": "把这个包修改成1台设备 NB01"},
+        files=[
+            ("files", ("base.tar.gz", backup_1, "application/gzip")),
+            ("files", ("SG_BROKEN.xlsx", broken_ctrl_xlsx, "application/octet-stream")),
+        ],
+    )
+    assert ro_ctrl.status_code == 200
+    assert ro_ctrl.json()["chat"]["status"] == "needs_clarification"
+    assert ro_ctrl.json()["chat"]["package"] is None
+    assert "只读遥测" in ro_ctrl.json()["chat"]["answer"]
+
+    # (g) Overlapping internal StartAddress intervals rejected by validate_south_intervals
+    bad_south = ET.fromstring(
+        "<Device>"
+        '<Tag id="1"><ComPort>1</ComPort><BusiName>NB01</BusiName>'
+        "<StartAddress>1</StartAddress><PointNumber>20</PointNumber><AlarmAddress>55001</AlarmAddress></Tag>"
+        '<Tag id="2"><ComPort>1</ComPort><BusiName>NB02</BusiName>'
+        "<StartAddress>10</StartAddress><PointNumber>20</PointNumber><AlarmAddress>55002</AlarmAddress></Tag>"
+        "</Device>"
+    )
+    with pytest.raises(ValueError, match="区间重叠"):
+        validate_south_intervals(bad_south)
+
+
+async def test_oam_kb_model_access_control_respects_acl_and_admin_policy(
+    client, db_session, tmp_path
+):
+    kb_dir = tmp_path / "acl_kb"
+    model_dir = kb_dir / "数采E" / "南向型号点表"
+    model_dir.mkdir(parents=True)
+    (model_dir / "SUN2000_5.0_PRIVATE.xlsx").write_bytes(_huawei_model_xlsx("5.0"))
+
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None,
+        auth_enabled=True,
+        knowledge_access_enabled=True,
+        confirmation_secret="test-secret-acl-1234567890",
+        knowledge_base_dir=str(kb_dir),
+        backup_dir=str(tmp_path / "backups"),
+        log_dir=str(tmp_path / "logs"),
+    )
+    db_session.add(
+        UserAccount(username="alice", password_hash=hash_password("pass-alice"), role="user")
+    )
+    db_session.add(
+        UserAccount(username="admin", password_hash=hash_password("pass-admin"), role="admin")
+    )
+    await db_session.commit()
+
+    alice_login = await client.post(
+        "/auth/login", json={"username": "alice", "password": "pass-alice"}
+    )
+    alice_headers = {"X-CSRF-Token": alice_login.json()["csrf_token"]}
+    alice_res = await client.post(
+        "/input",
+        headers=alice_headers,
+        data={"message": "把这个包修改成1台设备 SUN2000-5.0"},
+        files=[("files", ("base.tar.gz", _sample_oam_backup_tar(), "application/gzip"))],
+    )
+    assert alice_res.status_code == 200
+    assert alice_res.json()["chat"]["status"] == "needs_clarification"
+    assert alice_res.json()["chat"]["package"] is None
+
+    # Switch to admin session (clean cookies) -> admin retains KB model access per policy
+    client.cookies.clear()
+    admin_login = await client.post(
+        "/auth/login", json={"username": "admin", "password": "pass-admin"}
+    )
+    admin_headers = {"X-CSRF-Token": admin_login.json()["csrf_token"]}
+    admin_res = await client.post(
+        "/input",
+        headers=admin_headers,
+        data={"message": "把这个包修改成1台设备 SUN2000-5.0"},
+        files=[("files", ("base.tar.gz", _sample_oam_backup_tar(), "application/gzip"))],
+    )
+    assert admin_res.status_code == 200
+    assert admin_res.json()["chat"]["status"] == "completed"
+    assert admin_res.json()["chat"]["package"] is not None
+    assert "SUN2000_5.0_PRIVATE.xlsx" in admin_res.json()["chat"]["answer"]
+
+
+async def test_low_evidence_fallback_warns_uncertainty_and_keeps_troubleshooting_unblocked(
+    client, db_session
+):
+    # Empty KB PV query: status=failed + explicit uncertainty disclaimer + hints
+    low = await client.post(
+        "/input",
+        data={
+            "message": (
+                "怎么测试数采E北向通道通没通？"
+                "ChannelServer TLS handshake failed unexpected eof 怎么排查？"
+            )
+        },
+    )
+    assert low.status_code == 200
+    chat = low.json()["chat"]
+    assert chat["skill_id"] == "site_troubleshooting"
+    assert chat["status"] == "failed"
+    assert "未命中完整确切的专项答案" in chat["answer"]
+    assert "不一定完全适用" in chat["answer"]
+    assert "宽泛核查方向" in chat["answer"]
+
+    # Non-PV internal query keeps standard refusal without fabricated technical hints
+    non_pv = await client.post("/input", data={"message": "我司内部食堂报销流程是什么？"})
+    assert non_pv.status_code == 200
+    assert non_pv.json()["chat"]["status"] == "failed"
+    non_pv_ans = non_pv.json()["chat"]["answer"]
+    assert (
+        "资料不足以确定答案" in non_pv_ans
+        or "当前知识库没有找到足够可靠的依据" in non_pv_ans
+    )
+
+
+def test_oam_pack_does_not_hijack_conceptual_or_tool_questions():
+    from support_agent.services.business_skills import select_skill
+
+    for q in (
+        "把全站无功那个合成点去掉之后会对北向和群调群控有什么影响？",
+        "数采E本地有没有生成YAML和点表的工具软件，南向和北向分别用什么文件？",
+        "群调群控 algo-master 代码里共享内存（shmget）锁步协议怎么和 OAM 配合？",
+    ):
+        skill = select_skill(q)
+        assert skill is None or skill.identifier != "oam_pack"
+
+    q_tool = "数采E本地有没有生成YAML和点表的工具软件，南向和北向分别用什么文件？"
+    assert select_skill(q_tool) is None
+    assert select_skill("怎么做一套南向点表？").identifier == "point_table"

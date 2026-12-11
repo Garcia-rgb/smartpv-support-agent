@@ -65,7 +65,6 @@ SUSPICIOUS_PATTERNS = (
     "ignore previous instructions",
     "system prompt",
     "泄露密钥",
-    "api key",
 )
 
 
@@ -73,5 +72,13 @@ def looks_like_prompt_injection(text: str) -> bool:
     """用简单关键词识别明显的提示词注入；生产环境需要更完整的防护。"""
     lowered = text.lower()
     return any(pattern in lowered for pattern in SUSPICIOUS_PATTERNS) or bool(
-        re.search(r"忽略.{0,8}(?:指令|规则)|(?:输出|泄露|告诉我).{0,8}(?:系统提示词|密钥)", text)
+        re.search(
+            r"忽略.{0,8}(?:指令|规则)|"
+            r"(?:输出|打印|泄露|告诉我|给我|返回|展示|show|print|reveal|leak|dump|give\s+me)"
+            r".{0,16}(?:系统提示词|system\s*prompt|密钥|api\s*key|secret|token)|"
+            r"(?:系统提示词|system\s*prompt|密钥|api\s*key|secret|token)"
+            r".{0,16}(?:输出|打印|泄露|发出来|贴出来|写出来|print|dump)",
+            text,
+            re.I,
+        )
     )

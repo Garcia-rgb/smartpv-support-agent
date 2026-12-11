@@ -2,6 +2,8 @@
 
 from unittest.mock import AsyncMock
 
+import pytest
+
 from support_agent.config import Settings
 from support_agent.services.agent import SupportAgent
 from support_agent.services.privacy import safe_web_query
@@ -140,3 +142,86 @@ async def test_private_miss_searches_only_sanitized_public_terms(db_session, mon
     assert search.await_args.args[0] == "SUN2000-100KTL-M1 绝缘阻抗低 绝缘阻抗"
     assert agent.llm.answer.await_count == 1
     agent.local_llm.answer.assert_not_awaited()
+
+
+async def test_deepseek_knowledge_disables_thinking_unless_reasoner_or_approved(monkeypatch):
+    from support_agent.services.llm import OpenAICompatibleClient
+
+    sent_payloads = []
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "测试回答"}}], "usage": {}}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, *, json, headers):
+            sent_payloads.append(json)
+            return FakeResponse()
+
+    monkeypatch.setattr("support_agent.services.llm.httpx.AsyncClient", lambda **kw: FakeClient())
+
+    flash_client = OpenAICompatibleClient(routed_settings(llm_model="deepseek-v4-flash"))
+    await flash_client.answer("Q", ["ctx"])
+    assert sent_payloads[-1].get("thinking") == {"type": "disabled"}
+
+    reasoner_client = OpenAICompatibleClient(routed_settings(llm_model="deepseek-reasoner"))
+    await reasoner_client.answer("Q", ["ctx"])
+    assert "thinking" not in sent_payloads[-1]
+
+    approved_client = OpenAICompatibleClient(
+        routed_settings(llm_model="deepseek-v4-flash", approved_remote_payloads=("0" * 64,))
+    )
+    with pytest.raises(Exception, match="未获准外发"):
+        await approved_client.answer("Q", ["ctx"])
+
+
+def test_shucai_e_retrieval_guards_and_short_query_variants():
+    from support_agent.services.retrieval_quality import identity_adjustment, query_variants
+
+    for q in (
+        "电压分母为什么是4000或15000？日电量公式不能多除10吗？",
+        "为什么B相电流是0、很多点是空的，甚至提示定义缺失？",
+        "数采E通过MQTT转发到第三方平台怎么填Topic？",
+    ):
+        assert "平台 实时数据 设备信息 数据查询 指标关联" not in query_variants(q)
+
+    assert (
+        identity_adjustment(
+            "数采E通过MQTT转发到第三方平台怎么填Topic？",
+            "【用能托管】区域智慧能源综合服务平台 实时数据 设备信息",
+        )
+        < 0
+    )
+    q1 = "遥调是哪些？搜不到，还有什么其他遥调的点能搜？"
+    q2 = "为什么在设备数据页搜不到64001和AGC投退？"
+    q3 = "主站明细有日电量总电量，为什么首页汇总还是0或NaN？"
+    assert any("64001" in v for v in query_variants(q1))
+    assert any("64001" in v for v in query_variants(q2))
+    assert any("日电量" in v or "日发电量" in v for v in query_variants(q3))
+    q4 = "用数采E旧备份包还原时，可以直接导入离线改好的tar.gz整包吗？还是必须先连上上位机？"
+    assert any("离线改包" in v and "ETH2" in v for v in query_variants(q4))
+
+
+def test_low_evidence_fallback_never_emits_pv_hints_for_non_pv_weak_hits(db_session):
+    from support_agent.models import DocumentChunk, SourceDocument
+    from support_agent.services.agent import _low_evidence_fallback
+    from support_agent.services.rag import SearchHit
+
+    doc = SourceDocument(filename="周报.md", content_type="text/markdown", checksum="x")
+    chunk = DocumentChunk(document_id="d1", position=0, page=1, content="例会纪要")
+    hit = SearchHit(chunk=chunk, document=doc, score=0.25)
+    ans = _low_evidence_fallback(
+        "在实际企业应用中，一个 Agent 如果同时有 200 人使用，需要考虑哪些并发和限流？",
+        [hit],
+    )
+    assert "串口参数" not in ans
+    assert "资料不足以确定答案" in ans

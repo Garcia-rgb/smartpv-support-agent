@@ -20,10 +20,11 @@ class BusinessSkill:
 SKILLS = {
     "point_table": BusinessSkill("point_table", "点表制作"),
     "site_troubleshooting": BusinessSkill("site_troubleshooting", "现场排查"),
+    "oam_pack": BusinessSkill("oam_pack", "数采E接入与改包"),
 }
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=8)
 def instructions(identifier: str) -> str:
     if identifier not in SKILLS:
         raise ValueError("未注册的业务skill")
@@ -33,13 +34,52 @@ def instructions(identifier: str) -> str:
     return text
 
 
+_OAM_EXPLICIT = re.compile(
+    r"OAM[_\s-]*backup|OAM备份|OAM还原|OAM包|配置包|改包|点表包|点表\s*ZIP|点表移植|联调包",
+    re.IGNORECASE,
+)
+_OAM_PRODUCT = re.compile(r"数采\s*E|SmartLogger\s*E|iCleanLogger", re.IGNORECASE)
+_OAM_INTENT = re.compile(
+    r"接入|点表|配置|改包|备份|还原|导出|生成|群调|南向|北向|点号|算法|模板|移植|提取|清单|补充"
+)
+_OAM_BUILD_ACTION_RE = re.compile(
+    r"改包|出包|生成.{0,6}包|导出.{0,6}(?:ZIP|包)|点表包|点表\s*ZIP|点表移植|"
+    r"联调包|还原包|怎么接入|如何接入|需要.{0,6}(?:资料|文件|材料)|"
+    r"准备.{0,6}(?:资料|文件|材料)|提取资料|继续补充",
+    re.IGNORECASE,
+)
+_OAM_TROUBLESHOOT_RE = re.compile(
+    r"怎么测|测.{0,4}通|通没通|ssh|报文|握手|tls|日志|品质位|置\s*0|来回跳|"
+    r"不对|为空|没数据|无数据|不刷新|断联|离线|告警|故障|报错|排查|怎么看|"
+    r"调不动|没动|搜哪个|怎么搜|搜不到|有哪些项|怎么填|哪种点表|为什么|为啥|软件版本|"
+    r"什么影响|有何影响|有没有|工具软件|代码|共享内存|shmget|原理|架构|怎么配合|"
+    r"什么意思|怎么用|离线改好|tar\.gz整包",
+    re.IGNORECASE,
+)
+
+
 def select_skill(text: str) -> BusinessSkill | None:
-    if "点表" in text and re.search(r"制作|生成|导出|做.{0,4}点表|上传.*协议", text):
+    explicit_build = _OAM_BUILD_ACTION_RE.search(text)
+    looks_like_oam = _OAM_EXPLICIT.search(text) or (
+        _OAM_PRODUCT.search(text) and _OAM_INTENT.search(text)
+    )
+    if (explicit_build and looks_like_oam) or (
+        looks_like_oam and not _OAM_TROUBLESHOOT_RE.search(text)
+    ):
+        return SKILLS["oam_pack"]
+    if (
+        "点表" in text
+        and re.search(r"制作|生成|导出|做.{0,4}点表|上传.*协议", text)
+        and not re.search(r"有没有|工具软件|有哪些软件|用什么文件|分别用什么", text)
+    ):
         return SKILLS["point_table"]
     if re.search(
         r"挂不上|挂载不上|不刷新|不更新|数据.{0,5}不对|无直流|没数据|无数据|"
-        r"通信中断|通讯中断|离线|断联|告警|故障|异常|已检查|检查了|已反馈",
+        r"通信中断|通讯中断|离线|断联|告警|故障|异常|已检查|检查了|已反馈|"
+        r"握手|tls|品质位|来回跳|置\s*0|调不动|没动|通没通|怎么测.*通道|"
+        r"IEC104.*日志|日志.*怎么看",
         text,
+        re.IGNORECASE,
     ):
         return SKILLS["site_troubleshooting"]
     return None

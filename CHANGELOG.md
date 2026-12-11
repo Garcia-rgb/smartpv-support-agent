@@ -1,5 +1,14 @@
 # 更新日志
 
+## [Unreleased]
+
+- **`oam_pack` 业务 Skill 化、正式包门槛与隐私旁路修复**：将数采 E 改包注册为受控业务 Skill（[business_skills/oam_pack](src/support_agent/business_skills/oam_pack/SKILL.md)）；去除 OAM 改包路径上的远程 DeepSeek 旁路，仅在本地就绪且目标底包归属确认、核心控点零缺项时允许导出「OAM 正式还原包」，存在非控制类缺项须经确认后输出带标记的「OAM 联调包」，无底包或纯点位移植导出「点表 ZIP」（[oam_pack.py](src/support_agent/services/oam_pack.py)、[main.py](src/support_agent/main.py)、[static/index.html](static/index.html)）。
+- **DeepSeek 思考模式与路由/工具链全面修复（经 68 题真实 E2E 实测）**：
+  - 在 [llm.py](src/support_agent/services/llm.py) 为非 `reasoner` 的 DeepSeek `knowledge`/`general`/`quiz` 请求补全 `thinking={"type": "disabled"}`，消除 512 token 耗尽于思考链导致的空串回退与正文截断；
+  - 收窄 `oam_pack` 与 `point_table` 文本触发条件（[business_skills.py](src/support_agent/services/business_skills.py)），不再误拦排障、原理影响及工具清单类提问；
+  - 优化 [retrieval_quality.py](src/support_agent/services/retrieval_quality.py) 领域护栏与同义扩展，解决数采 E 查询误串《用能托管》手册及短问/离线还原召回不足的问题；
+  - 完善多机型容量/视在功率算式解析（[engineering_intents.py](src/support_agent/services/engineering_intents.py)）、无本地模型时的非敏感通用问答外发兜底与光伏降级域隔离（[agent.py](src/support_agent/services/agent.py)）、`app_answer` 隐私控制自解释（[general_questions.py](src/support_agent/services/general_questions.py)）及提示词注入词判定防误杀（[security.py](src/support_agent/services/security.py)）。
+
 ## [1.18.0] - 2026-12-11
 
 - **数采 E（SmartLogger E）对话式配置包生成与多轮增量微调**：新增纯 Python 多厂家点表编译器（[oam_models.py](src/support_agent/services/oam_models.py)）与改包流水线（[oam_pack.py](src/support_agent/services/oam_pack.py)）；支持在主聊天框直接上传 `OAM_backup_*.tar.gz` 底包、南向设备清单（文字/截图 RapidOCR/Excel）、多厂家点表 `.xlsx` 与北向调度点表 `.xlsx`/`.csv`，联动更新南向 XML、北向 `sgcc.yaml` / `sgcc_trd.yaml`、`YC_Synthetic.csv` / `YX_Synthetic.csv` 与 `algo_yaml`（`XN.yaml` / `XN-algo.yaml` 可写遥调点约束），完整保留证书/软链接并回读校验，聊天内返回按账号隔离的 `.tar.gz` 下载卡片与跨轮增量修改，拦截压缩包路径穿越。

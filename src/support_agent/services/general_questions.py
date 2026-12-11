@@ -62,6 +62,27 @@ def app_answer(text: str, settings: Settings) -> str | None:
             "识别截图、制作点表和做简单计算。你也可以问我当前使用的模型，"
             "或用「通用：」开头提出写作、翻译等问题。"
         )
+    if re.search(
+        r"(?:助手|系统|你们).{0,12}(?:怎么控制|如何控制|为什么).{0,18}"
+        r"(?:不外发|外发|隐私|只走本地|受限)",
+        question,
+    ):
+        paths = []
+        if settings.local_llm_enabled:
+            paths.append(f"本地模型 **{settings.local_llm_model}**")
+        if settings.llm_enabled or settings.public_chat_enabled:
+            paths.append(f"远程模型 **{settings.llm_model}**")
+        models_desc = "、".join(paths) if paths else "纯本地规则与检索"
+        return (
+            "我通过「隐私分流 + 权限隔离」控制公司内部资料不外发：\n"
+            "1. **默认内部判定**：涉及现场设备、站名、IP、序列号、日志或内部知识库的问题，"
+            "统一判定为 `private`，不走公开闲聊链路。\n"
+            "2. **外发约束与本地兜底**：启用 `PRIVACY_ROUTING_ENABLED` 后，"
+            "内部资料检索不带会话历史外发；如启用了本地 Qwen 或 `APPROVED_REMOTE_PAYLOADS` 白名单，"
+            "内部资料完全不出本机。\n"
+            f"3. **当前模型状态**：{models_desc}（未配置本地生成模型时，无命中或受限问题会回退为"
+            "本地规则或受限提示）。"
+        )
     return None
 
 

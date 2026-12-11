@@ -166,16 +166,21 @@ class Clarification(BaseModel):
     hints: list[str]
 
 
+PackageDeliveryType = Literal["oam_formal", "oam_debug", "point_pack_zip"]
+
+
 class GeneratedPackageView(BaseModel):
     id: str
     filename: str
     size_bytes: int
     download_url: str
+    package_type: PackageDeliveryType = "oam_formal"
+    label: str = ""
 
 
 class ChatResponse(BaseModel):
     next_action: Literal["point_table", "modbus_parse", "register_decode"] | None = None
-    skill_id: Literal["point_table", "site_troubleshooting"] | None = None
+    skill_id: Literal["point_table", "site_troubleshooting", "oam_pack"] | None = None
     session_id: str
     message_id: str
     user_message_id: str | None = None

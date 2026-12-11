@@ -14,6 +14,12 @@ BRANDS = {
     "华为": re.compile(r"华为|Huawei|SUN2000|SmartLogger", re.I),
     "固德威": re.compile(r"固德威|GoodWe|\bGW\d+[A-Z0-9-]*", re.I),
 }
+_SHUCAI_E_DOMAIN_RE = re.compile(
+    r"数采|采集器|SmartLogger|北向|南向|点表|104|遥测|遥信|遥控|遥调|MQTT|"
+    r"第三方平台|分母|日电量公式|定义缺失|AGC|AVC|XN\.yaml",
+    re.I,
+)
+_HOSTING_PLATFORM_RE = re.compile(r"用能托管|托管平台|区域智慧能源|智慧能源综合服务平台")
 PV_CHANNEL = re.compile(r"(?<![A-Z0-9])(?:PV|NB)\d+(?![A-Z0-9])", re.I)
 TOPICS = (
     (
@@ -59,12 +65,30 @@ def query_variants(query: str) -> list[str]:
     for pattern, canonical, _ in TOPICS:
         if pattern.search(query):
             variants.append(" ".join(brands + [canonical]))
-    if re.search(r"平台|实时信息|实时数据|组串|电压|电流|数据.*不对|值有问题", query):
-        variants = [
-            query,
-            "平台 实时数据 设备信息 数据查询 指标关联",
-            "平台 数据异常 点表 寄存器 倍率 字序",
-        ]
+    is_shucai_e = bool(
+        _SHUCAI_E_DOMAIN_RE.search(query) and not _HOSTING_PLATFORM_RE.search(query)
+    )
+    platform_like = bool(
+        re.search(r"平台|实时信息|实时数据|组串|电压|电流|数据.*不对|值有问题", query)
+    )
+    if platform_like and not is_shucai_e:
+        if not (
+            re.search(r"分母|公式|定义缺失|空的|是0", query)
+            and not re.search(r"平台|实时信息|实时数据|托管", query)
+        ):
+            variants = [
+                query,
+                "平台 实时数据 设备信息 数据查询 指标关联",
+                "平台 数据异常 点表 寄存器 倍率 字序",
+            ]
+    if re.search(r"遥调|64001|645\d\d|646\d\d|AGC投退|搜不到", query, re.I):
+        variants.append("数采 遥调 遥控 内置点 设备数据 64001 64501 64605 255 搜不到")
+    if re.search(r"日电量|总电量|首页汇总|NaN|分母|4000|15000", query, re.I):
+        variants.append("数采 全站 日发电量 总发电量 电压 分母 合成点 主站 明细 汇总")
+    if re.search(r"定义缺失|B相电流|点是空的|很多点", query, re.I):
+        variants.append("数采 点表 定义缺失 B相电流 南向 模板 错位")
+    if re.search(r"备份包|tar\.gz|整包|离线改|还原", query, re.I):
+        variants.append("数采E 离线改包 备份还原 tar.gz 上位机 ETH2 导入 重启")
     return list(dict.fromkeys(variants))[:3]
 
 
@@ -72,9 +96,12 @@ def identity_adjustment(query: str, content: str, settings: Settings | None = No
     settings = settings or get_settings()
     wanted, found = set(product_models(query)), set(product_models(content))
     score = settings.identity_model_match_bonus if wanted & found else 0.0
-    if re.search(r"平台|实时信息|实时数据|值有问题|数据.*不对", query):
+    is_shucai_e = bool(_SHUCAI_E_DOMAIN_RE.search(query) and not _HOSTING_PLATFORM_RE.search(query))
+    if not is_shucai_e and re.search(r"平台|实时信息|实时数据|值有问题|数据.*不对", query):
         if re.search(r"实时数据|设备信息|数据查询|指标关联", content):
             score += settings.identity_platform_bonus
+    if is_shucai_e and _HOSTING_PLATFORM_RE.search(content):
+        score -= settings.identity_brand_conflict_penalty
     # A different exact model remains visible as a weaker, explicitly limited source.
     if wanted and found and not wanted & found:
         score -= settings.identity_model_conflict_penalty

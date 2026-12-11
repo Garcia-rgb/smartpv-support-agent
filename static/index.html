@@ -332,13 +332,17 @@
     margin-top:10px; padding:10px 12px; border:1px solid #bfe0da; border-radius:10px;
     background:var(--brand-soft); display:flex; align-items:center; gap:10px; flex-wrap:wrap;
   }
+  .pkg-card.pkg-debug { border-color:#e5b96d; background:#fff8eb; }
+  .pkg-card.pkg-zip { border-color:#b8cfe8; background:#f0f6fc; }
   .pkg-card .pkg-meta { flex:1 1 200px; min-width:0; }
   .pkg-card .pkg-name { font-weight:650; font-size:13px; color:#0b5a54; overflow-wrap:anywhere; }
+  .pkg-card.pkg-debug .pkg-name { color:#8a4f00; }
   .pkg-card .pkg-sub { font-size:12px; color:#3c5b57; }
   .pkg-card a.pkg-dl {
     border:0; background:var(--brand); color:#fff; border-radius:8px;
     padding:7px 14px; font-size:13px; font-weight:600; text-decoration:none; white-space:nowrap;
   }
+  .pkg-card.pkg-debug a.pkg-dl { background:#b86b00; }
   .pkg-card a.pkg-dl:hover { opacity:.92; }
   .composer-inner.dragover { border-color:var(--brand); background:#f5fbf9; }
 </style>
@@ -934,14 +938,20 @@ function pendingBlock(action) {
 
 function packageBlock(pkg) {
   const box = document.createElement('div');
-  box.className = 'pkg-card';
+  const ptype = pkg.package_type || (pkg.filename && pkg.filename.endsWith('.zip') ? 'point_pack_zip' : 'oam_formal');
+  box.className = 'pkg-card' + (ptype === 'oam_debug' ? ' pkg-debug' : (ptype === 'point_pack_zip' ? ' pkg-zip' : ''));
   const kb = pkg.size_bytes >= 1024 * 1024
     ? (pkg.size_bytes / 1024 / 1024).toFixed(2) + ' MB'
     : (pkg.size_bytes / 1024).toFixed(1) + ' KB';
+  const badge = pkg.label || (
+    ptype === 'oam_debug' ? 'OAM 联调包（含跳过缺项）' :
+    (ptype === 'point_pack_zip' ? '数采E 点表包 ZIP' : 'OAM 正式还原包')
+  );
+  const btnText = ptype === 'oam_debug' ? '下载联调包' : (ptype === 'point_pack_zip' ? '下载点表 ZIP' : '下载正式还原包');
   box.innerHTML =
     '<div class="pkg-meta"><div class="pkg-name">📦 ' + esc(pkg.filename) + '</div>' +
-    '<div class="pkg-sub">已完成离线回读校验 · ' + esc(kb) + '</div></div>' +
-    '<a class="pkg-dl" href="' + esc(pkg.download_url) + '" download="' + esc(pkg.filename) + '">下载配置包</a>';
+    '<div class="pkg-sub">' + esc(badge) + ' · 已完成离线回读校验 · ' + esc(kb) + '</div></div>' +
+    '<a class="pkg-dl" href="' + esc(pkg.download_url) + '" download="' + esc(pkg.filename) + '">' + btnText + '</a>';
   return box;
 }
 

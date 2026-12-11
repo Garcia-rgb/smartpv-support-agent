@@ -131,6 +131,56 @@ def _frame(text: str, previous: EngineeringPlan | None = None) -> EngineeringPla
     return EngineeringPlan("modbus_parse", args)
 
 
+_CAP_INTENT = re.compile(r"算一下|计算|总容量|总有功|总功率|视在功率|共多少|一共")
+_CAP_SPEC = re.compile(
+    r"(?P<count>\d+)\s*台\s*(?P<power>\d+(?:\.\d+)?)\s*(?P<unit>kW|MW|千瓦|兆瓦)", re.I
+)
+_CAP_FACTOR = re.compile(
+    r"(?:视在功率|按)\D{0,6}(\d+(?:\.\d+)?)\s*倍|(\d+(?:\.\d+)?)\s*倍\s*(?:视在功率|系数)"
+)
+
+
+def parse_capacity_calc(text: str) -> tuple[float, str, str, float | None, str] | None:
+    if not _CAP_INTENT.search(text):
+        return None
+    specs = list(_CAP_SPEC.finditer(text))
+    if not specs:
+        return None
+    units = {"MW" if m.group("unit").lower() in {"mw", "兆瓦"} else "kW" for m in specs}
+    target_unit = "MW" if units == {"MW"} else "kW"
+    total_rated = 0.0
+    expr_terms: list[str] = []
+    desc_terms: list[str] = []
+    for match in specs:
+        count = int(match.group("count"))
+        power_raw = match.group("power")
+        power = float(power_raw)
+        unit = "MW" if match.group("unit").lower() in {"mw", "兆瓦"} else "kW"
+        if target_unit == "kW" and unit == "MW":
+            total_rated += count * power * 1000
+            expr_terms.append(f"{count} * {power_raw} * 1000")
+        else:
+            total_rated += count * power
+            expr_terms.append(f"{count} * {power_raw}")
+        desc_terms.append(f"{count} × {power:g} {unit}")
+    sum_expr = " + ".join(expr_terms)
+    breakdown = " + ".join(desc_terms)
+    factor_match = _CAP_FACTOR.search(text)
+    factor_raw = (factor_match.group(1) or factor_match.group(2)) if factor_match else None
+    factor = float(factor_raw) if factor_raw else None
+    if factor_raw:
+        base = f"({sum_expr})" if len(expr_terms) > 1 else sum_expr
+        expr = f"{base} * {factor_raw}"
+    else:
+        expr = sum_expr
+    return total_rated, target_unit, breakdown, factor, expr
+
+
+def _capacity_calc(text: str) -> EngineeringPlan | None:
+    parsed = parse_capacity_calc(text)
+    return EngineeringPlan("calculator", {"expression": parsed[4]}) if parsed else None
+
+
 def plan_engineering(text: str, history: list[dict] | None = None) -> EngineeringPlan | None:
     previous = None
     # Never reuse unrelated conversations; this history is already ownership checked.
@@ -168,4 +218,6 @@ def plan_engineering(text: str, history: list[dict] | None = None) -> Engineerin
         frame = True
     if frame and not definition:
         return _frame(text, previous if previous and previous.name == "modbus_parse" else None)
+    if not definition:
+        return _capacity_calc(text)
     return None
