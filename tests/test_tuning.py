@@ -4,7 +4,6 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
-
 from support_agent.config import Settings, get_settings
 from support_agent.models import DocumentChunk, SourceDocument
 from support_agent.services.agent import SupportAgent, conversation_context
@@ -227,7 +226,6 @@ async def test_generation_parameters_reach_model_request():
     from unittest.mock import patch
 
     import httpx
-
     from support_agent.services.llm import OpenAICompatibleClient
 
     settings = Settings(

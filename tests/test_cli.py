@@ -10,7 +10,6 @@ import subprocess
 import sys
 
 import pytest
-
 from support_agent import __version__
 from support_agent.cli import (
     EXIT_ISSUES,

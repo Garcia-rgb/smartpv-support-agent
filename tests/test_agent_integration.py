@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from support_agent.config import Settings
 from support_agent.models import AuditLog
 from support_agent.services.agent import SupportAgent
@@ -370,7 +369,9 @@ async def test_remote_model_is_called_through_chat_with_tools(
         new_callable=AsyncMock,
         return_value=AssistantTurn("模拟模型回答", []),
     ) as mock_chat:
-        response = await SupportAgent(db_session, llm_settings()).respond("你好", None, "u1")
+        response = await SupportAgent(db_session, llm_settings()).respond(
+            "查看设备 SN-2024-000123 的运行状态", None, "u1"
+        )
 
     assert response.answer == "模拟模型回答"
     mock_chat.assert_awaited_once()
@@ -390,7 +391,9 @@ async def test_model_failure_degrades_instead_of_raising(db_session: AsyncSessio
         new_callable=AsyncMock,
         side_effect=LLMError("模型服务暂时不可用", "service", True),
     ):
-        response = await SupportAgent(db_session, llm_settings()).respond("你好", None, "u1")
+        response = await SupportAgent(db_session, llm_settings()).respond(
+            "查看设备 SN-2024-000123 的运行状态", None, "u1"
+        )
 
     assert "稍后重试" in response.answer
     assert response.status == "degraded"
@@ -406,7 +409,9 @@ async def test_deterministic_model_failure_is_not_retryable(db_session: AsyncSes
         new_callable=AsyncMock,
         side_effect=LLMError("模型服务拒绝了请求", "authentication", False),
     ):
-        response = await SupportAgent(db_session, llm_settings()).respond("你好", None, "u1")
+        response = await SupportAgent(db_session, llm_settings()).respond(
+            "查看设备 SN-2024-000123 的运行状态", None, "u1"
+        )
 
     assert response.status == "degraded"
     assert response.retryable is False

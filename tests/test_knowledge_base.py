@@ -4,7 +4,6 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from support_agent.models import DocumentChunk
 from support_agent.services.knowledge_base import (
     load_smartpv_corpus,

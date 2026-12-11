@@ -1,5 +1,11 @@
 # 更新日志
 
+## [1.18.0] - 2026-12-11
+
+- **数采 E（SmartLogger E）对话式配置包生成与多轮增量微调**：新增纯 Python 多厂家点表编译器（[oam_models.py](src/support_agent/services/oam_models.py)）与改包流水线（[oam_pack.py](src/support_agent/services/oam_pack.py)）；支持在主聊天框直接上传 `OAM_backup_*.tar.gz` 底包、南向设备清单（文字/截图 RapidOCR/Excel）、多厂家点表 `.xlsx` 与北向调度点表 `.xlsx`/`.csv`，联动更新南向 XML、北向 `sgcc.yaml` / `sgcc_trd.yaml`、`YC_Synthetic.csv` / `YX_Synthetic.csv` 与 `algo_yaml`（`XN.yaml` / `XN-algo.yaml` 可写遥调点约束），完整保留证书/软链接并回读校验，聊天内返回按账号隔离的 `.tar.gz` 下载卡片与跨轮增量修改，拦截压缩包路径穿越。
+- **AutoDL 试点隐私分流与逐文档账号授权**：实现 DeepSeek（明确公开独立问题）与本地 Qwen（内部资料、附件与私有上下文）自动分流；支持管理员逐文档授予/撤销普通账号检索权限，撤权后同步校验缓存、刷题、历史与重试链路；支持邀请码注册与可控凭据目录加载。
+- **P0 生产治理与可观测性加固**：按 `development` / `pilot` / `production` 隔离凭据目录与权限校验；增加单轮共享 token 预算、模型与任务独立熔断及并发准入控制（[model_limits.py](src/support_agent/services/model_limits.py)、[admission.py](src/support_agent/services/admission.py)）；补充 Linux 非 root 只读发布脚本（`scripts/serve_unprivileged.sh`）并在托管/ACL 环境屏蔽模拟设备工具；新增服务端请求追踪 trace、脱敏审计及部署冒烟与合成压测工具（`scripts/deployment_smoke.py`、`scripts/synthetic_pilot.py`、`scripts/pilot_load.js`）。
+
 ## [1.17.1] - 2026-10-21
 
 - 将人工对照确认的规则接入点表上传、预览与导出：Modbus/104各自关联后合并，ID使用不重复流水号，104采集周期留空，偏移量和增益保留来源值。

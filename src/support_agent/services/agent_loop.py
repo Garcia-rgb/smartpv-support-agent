@@ -28,10 +28,12 @@
 import asyncio
 import inspect
 import json
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Protocol
 
+from ..observability import trace_event
 from .llm import AssistantTurn, LLMError
 from .modbus_tools import decode_registers, parse_modbus_frame
 from .tools import ToolError, query_device, safe_calculate
@@ -109,7 +111,7 @@ class ToolSpec:
         }
 
 
-def build_tool_registry() -> dict[str, ToolSpec]:
+def build_tool_registry(*, demo_device: bool = True) -> dict[str, ToolSpec]:
     """服务端唯一可信的工具执行表；模型看不到这张表，只能按名字申请。
 
     这里的工具都是纯计算，不依赖数据库或请求上下文。
@@ -183,17 +185,19 @@ def build_tool_registry() -> dict[str, ToolSpec]:
         },
         handler=lambda a: decode_registers(**a),
     )
+    if not demo_device:
+        registry.pop("query_device")
     return registry
 
 
 def build_support_registry(
-    search_knowledge_base: Callable[[str], Awaitable[str]],
+    search_knowledge_base: Callable[[str], Awaitable[str]], *, demo_device: bool = True,
 ) -> dict[str, ToolSpec]:
     """在核心工具之上，补上需要数据库会话的资料检索工具。
 
     ``search_knowledge_base`` 需要数据库会话，由调用方注入。
     """
-    registry = build_tool_registry()
+    registry = build_tool_registry(demo_device=demo_device)
     registry["search_knowledge_base"] = ToolSpec(
         name="search_knowledge_base",
         description=(
@@ -275,6 +279,24 @@ async def _invoke(spec: ToolSpec, arguments: dict[str, Any]) -> Any:
 
 
 async def execute_tool_call(
+    name: str, raw_arguments: Any, registry: dict[str, ToolSpec]
+) -> ToolOutcome:
+    started = time.monotonic()
+    tool = name if name in registry else "unknown"
+    try:
+        result = await _execute_tool_call(name, raw_arguments, registry)
+    except asyncio.CancelledError:
+        trace_event("tool_call", tool=tool, ok=False, error_kind="cancelled",
+                    elapsed_ms=round((time.monotonic() - started) * 1000, 2))
+        raise
+    trace_event(
+        "tool_call", tool=tool, ok=result.ok,
+        error_kind=result.error_kind, elapsed_ms=round((time.monotonic() - started) * 1000, 2),
+    )
+    return result
+
+
+async def _execute_tool_call(
     name: str, raw_arguments: Any, registry: dict[str, ToolSpec]
 ) -> ToolOutcome:
     """执行一次工具调用。

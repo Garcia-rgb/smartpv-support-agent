@@ -1,7 +1,6 @@
 from types import SimpleNamespace
 
 import pytest
-
 from support_agent.services.quiz import _altitude_rule, _bank_match, parse_question, recognize_image
 
 

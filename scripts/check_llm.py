@@ -22,18 +22,11 @@ QUESTION = "帮我算一下 (12+8)/4 是多少"
 CONTEXT = "绝缘阻抗低（告警 2062）处理：检查阵列对地阻抗，并确认保护地线连接可靠。"
 
 
-def mask(secret: str | None) -> str:
-    """只显示密钥的前几位，避免把密钥打进日志。"""
-    if not secret:
-        return "(未配置)"
-    return f"{secret[:4]}{'*' * 8}（长度 {len(secret)}）"
-
-
 async def main() -> int:
     settings = Settings(_env_file=REPO_ROOT / ".env")
     print(f"base_url : {settings.llm_base_url or '(未配置)'}")
     print(f"model    : {settings.llm_model or '(未配置)'}")
-    print(f"api_key  : {mask(settings.llm_api_key)}")
+    print(f"api_key  : {'已配置' if settings.llm_api_key else '未配置'}")
     if not settings.llm_enabled:
         print("\n三项配置没齐，/chat 会退回本地规则模型。请把 .env 里的 LLM_API_KEY 填上。")
         return 1

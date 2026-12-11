@@ -2,7 +2,6 @@ import math
 import struct
 
 import pytest
-
 from support_agent.services.modbus_tools import crc16, decode_registers, parse_modbus_frame
 from support_agent.services.tools import ToolError
 

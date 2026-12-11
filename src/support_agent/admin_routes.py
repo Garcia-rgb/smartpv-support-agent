@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import __version__
@@ -15,6 +15,7 @@ from .db import get_db
 from .models import (
     AuditLog,
     Conversation,
+    DocumentAccessGrant,
     DocumentChunk,
     Feedback,
     Message,
@@ -51,6 +52,10 @@ class DocumentUpdate(BaseModel):
     visibility: Literal["public", "private"] | None = None
 
 
+class DocumentAccessUpdate(BaseModel):
+    usernames: list[str] = Field(max_length=500)
+
+
 @router.get("/overview")
 async def overview(db: DB, settings: Config, admin: Admin, response: Response) -> dict:
     response.headers["Cache-Control"] = "no-store"
@@ -69,16 +74,26 @@ async def overview(db: DB, settings: Config, admin: Admin, response: Response) -
 
 
 @router.get("/documents")
-async def documents(db: DB, admin: Admin, limit: Limit = 25, offset: Offset = 0) -> dict:
+async def documents(db: DB, admin: Admin, settings: Config, limit: Limit = 25, offset: Offset = 0):
     total = await db.scalar(select(func.count()).select_from(SourceDocument)) or 0
     docs = (await db.scalars(select(SourceDocument).order_by(
         SourceDocument.created_at.desc(), SourceDocument.id).offset(offset).limit(limit))).all()
     grouped = {doc.id: [] for doc in docs}
+    grants: dict[str, list[str]] = {doc.id: [] for doc in docs}
     if docs:
         for document_id, metadata in (await db.execute(
                 select(DocumentChunk.document_id, DocumentChunk.chunk_metadata).where(
                     DocumentChunk.document_id.in_(grouped)))).all():
             grouped[document_id].append(metadata or {})
+    if docs and settings.knowledge_access_enabled:
+        rows = await db.execute(
+            select(DocumentAccessGrant.document_id, UserAccount.username)
+            .join(UserAccount, UserAccount.id == DocumentAccessGrant.user_id)
+            .where(DocumentAccessGrant.document_id.in_(grants))
+            .order_by(UserAccount.username)
+        )
+        for document_id, username in rows:
+            grants[document_id].append(username)
     items = []
     for doc in docs:
         metadata = grouped[doc.id]
@@ -88,8 +103,41 @@ async def documents(db: DB, admin: Admin, limit: Limit = 25, offset: Offset = 0)
                       "created_at": as_utc(doc.created_at), "enabled": any(
                           m.get("enabled") is not False for m in metadata),
                       "visibility": next(iter(scopes)) if len(scopes) == 1 else "mixed",
+                      "authorized_usernames": grants[doc.id],
                       "document_version": versions[0] if len(versions) == 1 else ""})
-    return {"items": items, "total": total, "limit": limit, "offset": offset}
+    return {"items": items, "total": total, "limit": limit, "offset": offset,
+            "knowledge_access_enabled": settings.knowledge_access_enabled}
+
+
+@router.put("/documents/{document_id}/access")
+async def update_document_access(
+    document_id: str, body: DocumentAccessUpdate, db: DB, settings: Config, admin: Admin,
+) -> dict:
+    if not settings.knowledge_access_enabled:
+        raise HTTPException(404, "当前未启用逐账号授权")
+    document = await db.get(SourceDocument, document_id, with_for_update=True)
+    if document is None:
+        raise HTTPException(404, "资料不存在")
+    usernames = sorted({name.strip().lower() for name in body.usernames if name.strip()})
+    accounts = (await db.scalars(
+        select(UserAccount).where(UserAccount.username.in_(usernames), UserAccount.role == "user")
+    )).all()
+    missing = sorted(set(usernames) - {account.username for account in accounts})
+    if missing:
+        raise HTTPException(422, "找不到这些普通账号：" + "、".join(missing))
+    await db.execute(
+        delete(DocumentAccessGrant).where(DocumentAccessGrant.document_id == document_id)
+    )
+    db.add_all(
+        DocumentAccessGrant(document_id=document_id, user_id=account.id) for account in accounts
+    )
+    db.add(AuditLog(
+        actor=admin.id, action="document_access_updated", resource=document_id,
+        detail={"authorized_count": len(accounts)},
+    ))
+    await db.commit()
+    await get_retrieval_cache(settings).invalidate()
+    return {"id": document_id, "authorized_usernames": usernames}
 
 
 @router.patch("/documents/{document_id}")

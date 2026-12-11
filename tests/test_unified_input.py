@@ -20,7 +20,8 @@ async def test_image_issue_uses_chat_after_local_ocr(client, monkeypatch):
         seen["image"] = data
         return "客户说逆变器无直流数值，现场应该怎样排查？"
 
-    async def fake_respond(self, message, session_id, user_id):
+    async def fake_respond(self, message, session_id, user_id, *, has_attachments=False):
+        assert has_attachments
         seen["message"] = message
         return ChatResponse(session_id="s1", message_id="m1", answer="先核对告警")
 
@@ -70,7 +71,8 @@ async def test_wechat_names_and_ui_noise_do_not_reach_agent(client, monkeypatch)
     seen = {}
     monkeypatch.setattr(main, "recognize_image", lambda data: raw)
 
-    async def fake_respond(self, message, session_id, user_id):
+    async def fake_respond(self, message, session_id, user_id, *, has_attachments=False):
+        assert has_attachments
         seen["message"] = message
         return ChatResponse(session_id="s1", message_id="m1", answer="需确认断联设备")
 
@@ -91,7 +93,8 @@ async def test_multiple_images_are_prepared_and_sent_to_agent_once(client, monke
     }
     monkeypatch.setattr(main, "recognize_image", lambda data: texts[data])
 
-    async def fake_respond(self, message, session_id, user_id):
+    async def fake_respond(self, message, session_id, user_id, *, has_attachments=False):
+        assert has_attachments
         seen.append(message)
         return ChatResponse(session_id="s1", message_id="m1", answer="先确认断联设备")
 
@@ -133,7 +136,8 @@ async def test_multiquiz_images_are_not_collapsed_to_a_single_quiz(client, monke
     )
     seen = []
 
-    async def fake_respond(self, message, session_id, user_id):
+    async def fake_respond(self, message, session_id, user_id, *, has_attachments=False):
+        assert has_attachments
         seen.append(message)
         assert not is_quiz(message)
         return ChatResponse(session_id="s1", message_id="m1", answer="联合问题回答")

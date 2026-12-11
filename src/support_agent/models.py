@@ -69,6 +69,16 @@ class SourceDocument(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class DocumentAccessGrant(Base):
+    __tablename__ = "document_access_grants"
+    document_id: Mapped[str] = mapped_column(
+        ForeignKey("source_documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("user_accounts.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+
+
 class MessageImage(Base):
     """Original uploaded images stored locally with their owning user message."""
 
@@ -201,3 +211,33 @@ class ReviewedCase(Base):
         ForeignKey("source_documents.id"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class OamPackageArtifact(Base):
+    """Generated SmartLogger E OAM backup .tar.gz returned in a chat message."""
+
+    __tablename__ = "oam_package_artifacts"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    session_id: Mapped[str] = mapped_column(ForeignKey("conversations.id"), index=True)
+    message_id: Mapped[str] = mapped_column(ForeignKey("messages.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class OamSessionContext(Base):
+    """Per-conversation state holding uploaded base backup/north/models for follow-up edits."""
+
+    __tablename__ = "oam_session_contexts"
+    session_id: Mapped[str] = mapped_column(ForeignKey("conversations.id"), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    base_backup_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    base_backup_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    north_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    north_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    south_models_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    last_plan: Mapped[dict] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

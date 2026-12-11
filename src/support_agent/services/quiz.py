@@ -6,11 +6,10 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_settings
-from ..models import DocumentChunk, SourceDocument
+from ..models import SourceDocument
 from ..schemas import Citation, QuizResponse
 from .rag import RAGService
 from .telemetry_input import spatial_telemetry_rows
@@ -31,7 +30,10 @@ def _ocr_engine():
         from rapidocr import RapidOCR
     except ImportError as exc:
         raise RuntimeError("本地图片识别组件未安装，请安装项目的 quiz 依赖") from exc
-    return RapidOCR()
+    return RapidOCR(params={
+        "EngineConfig.onnxruntime.intra_op_num_threads": get_settings().ocr_cpu_threads,
+        "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+    })
 
 
 def recognize_image(data: bytes) -> str:
@@ -267,10 +269,11 @@ async def answer_question(
     overlap: int | None = None,
     llm_client: object | None = None,
     visibility: str | None = None,
+    rag: RAGService | None = None,
 ) -> QuizResponse:
     kind, question, options = parse_question(raw_text)
     settings = getattr(llm_client, "settings", None) or get_settings()
-    rag = RAGService(db, chunk_size, overlap, settings=settings)
+    rag = rag or RAGService(db, chunk_size, overlap, settings=settings)
     hits = await _search_question(rag, question, visibility=visibility)
     hcsa_hits = [h for h in hits if "HCSA" in h.document.filename or "M11" in h.document.filename]
     citations = RAGService.citations(hcsa_hits[:2], settings)
@@ -281,13 +284,7 @@ async def answer_question(
     altitude = _altitude_rule(question, options)
     if altitude:
         # 规则也必须有本地原文支持，不能只凭代码写死的常识给出选项。
-        row = (
-            await db.execute(
-                select(DocumentChunk, SourceDocument)
-                .join(SourceDocument, SourceDocument.id == DocumentChunk.document_id)
-                .where(SourceDocument.filename.contains("M11-"))
-            )
-        ).all()
+        row = await rag.readable_chunk_rows(SourceDocument.filename.contains("M11-"))
         row = [r for r in row if (r[0].chunk_metadata or {}).get("enabled") is not False]
         if visibility == "public":
             row = [r for r in row if (r[0].chunk_metadata or {}).get("visibility") == "public"]
@@ -323,14 +320,7 @@ async def answer_question(
             ]
 
     if not selected and kind != "判断":
-        bank_rows = (
-            await db.execute(
-                select(DocumentChunk, SourceDocument)
-                .join(SourceDocument, SourceDocument.id == DocumentChunk.document_id)
-                # 同时覆盖「模拟题逐题解析」与后续追加的补充题解析文档。
-                .where(SourceDocument.filename.contains("题解析"))
-            )
-        ).all()
+        bank_rows = await rag.readable_chunk_rows(SourceDocument.filename.contains("题解析"))
         bank_rows = [r for r in bank_rows
                      if (r[0].chunk_metadata or {}).get("enabled") is not False]
         if visibility == "public":

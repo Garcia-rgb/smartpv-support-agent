@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import select
-
 from support_agent.config import Settings, get_settings, validate_runtime_settings
 from support_agent.main import app
 from support_agent.models import AuditLog, UserAccount

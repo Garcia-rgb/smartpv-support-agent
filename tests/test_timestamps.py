@@ -3,7 +3,6 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 from pydantic import TypeAdapter
 from sqlalchemy import select
-
 from support_agent.models import Conversation, Message
 from support_agent.schemas import UtcDatetime
 

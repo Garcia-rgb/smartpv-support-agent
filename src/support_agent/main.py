@@ -1,9 +1,15 @@
 import asyncio
+import base64
 import hashlib
+import hmac
+import io
+import json
 import os
 import re
 import secrets
+import tarfile
 import time
+import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
@@ -41,9 +47,12 @@ from .models import (
     LoginSession,
     Message,
     MessageImage,
+    OamPackageArtifact,
+    OamSessionContext,
     UserAccount,
+    utcnow,
 )
-from .observability import configure_file_logging, request_observability
+from .observability import configure_file_logging, request_observability, trace_event
 from .schemas import (
     AuthResponse,
     ChatRequest,
@@ -51,6 +60,7 @@ from .schemas import (
     DocumentResponse,
     EvaluationResponse,
     FeedbackRequest,
+    GeneratedPackageView,
     LoginRequest,
     ManagedUser,
     ManagedUserList,
@@ -59,6 +69,7 @@ from .schemas import (
     PasswordChangeRequest,
     PointTableGenerateRequest,
     QuizResponse,
+    RegistrationRequest,
     SessionListResponse,
     SessionResponse,
     SessionSummary,
@@ -69,6 +80,7 @@ from .schemas import (
     UserStatusRequest,
 )
 from .service_routes import router as service_router
+from .services.admission import RejectedBeforeProcessing, run_file_work
 from .services.agent import SupportAgent
 from .services.auth import (
     COOKIE_NAME,
@@ -86,7 +98,16 @@ from .services.cache import close_store, get_rate_limiter, get_store
 from .services.evaluation import describe_model, run_evaluation, summarize_layers
 from .services.input_routing import is_quiz
 from .services.issue_input import prepare_screenshot_question
+from .services.knowledge_access import require_readable_history
 from .services.llm import OpenAICompatibleClient
+from .services.oam_models import compile_south_model, scan_model_library
+from .services.oam_pack import (
+    DevicePlan,
+    build_oam_package,
+    classify_pack_attachment,
+    extract_device_plan,
+    index_oam_tar,
+)
 from .services.pointtable import MAX_BYTES as MAX_PROTOCOL_BYTES
 from .services.pointtable import PointTableError, generate_csv, validate_points
 from .services.privacy import classify_question
@@ -298,22 +319,59 @@ async def create_user(
 ) -> UserCredentialResponse:
     if admin is None:
         raise HTTPException(403, "需要管理员权限")
-    username = _user_name(body.username)
+    password = secrets.token_urlsafe(12)
+    user = await _create_regular_user(db, body.username, password, actor=admin.id)
+    response.headers["Cache-Control"] = "no-store"
+    return UserCredentialResponse(user=user, initial_password=password)
+
+
+async def _create_regular_user(
+    db: AsyncSession, username: str, password: str, actor: str | None = None,
+) -> UserAccount:
+    username = _user_name(username)
     if await db.scalar(select(UserAccount.id).where(UserAccount.username == username)):
         raise HTTPException(409, "登录名已存在")
-    password = secrets.token_urlsafe(12)
-    user = UserAccount(username=username, password_hash=hash_password(password), role="user")
+    password_hash = await run_in_threadpool(hash_password, password)
+    user = UserAccount(username=username, password_hash=password_hash, role="user")
     db.add(user)
     try:
         await db.flush()
     except IntegrityError as exc:
         await db.rollback()
         raise HTTPException(409, "登录名已存在") from exc
-    db.add(AuditLog(actor=admin.id, action="user_created", resource=user.id))
+    db.add(AuditLog(
+        actor=actor or user.id,
+        action="user_created" if actor else "user_registered",
+        resource=user.id,
+    ))
     await db.commit()
     await db.refresh(user)
+    return user
+
+
+@app.get("/auth/registration")
+async def registration_status(settings: SettingsDep, response: Response) -> dict[str, bool]:
     response.headers["Cache-Control"] = "no-store"
-    return UserCredentialResponse(user=user, initial_password=password)
+    return {"enabled": settings.auth_enabled and bool(settings.registration_invite_code)}
+
+
+@app.post("/auth/register", response_model=ManagedUser, status_code=201)
+async def register(
+    body: RegistrationRequest, request: Request, response: Response,
+    db: DbDep, settings: SettingsDep,
+) -> ManagedUser:
+    invite = settings.registration_invite_code
+    if not settings.auth_enabled or not invite:
+        raise HTTPException(404, "注册未开放")
+    origin = request.client.host if request.client else "unknown"
+    rate = await get_rate_limiter(settings).check(f"register:{origin}")
+    if not rate.allowed:
+        raise HTTPException(429, "注册尝试过于频繁，请稍后再试", headers=rate.headers)
+    if not hmac.compare_digest(body.invite_code.encode(), invite.get_secret_value().encode()):
+        raise HTTPException(403, "邀请码无效")
+    user = await _create_regular_user(db, body.username, body.password)
+    response.headers["Cache-Control"] = "no-store"
+    return ManagedUser.model_validate(user)
 
 
 @app.patch("/admin/users/{user_id}/status", response_model=ManagedUser)
@@ -354,7 +412,7 @@ async def reset_user_password(
 
 @app.post("/point-tables/parse")
 async def parse_point_table_protocol(
-    user: AuthenticatedUser, direction: Annotated[str, Form()],
+    user: AuthenticatedUser, settings: SettingsDep, direction: Annotated[str, Form()],
     file: Annotated[UploadFile | None, File()] = None,
     files: Annotated[list[UploadFile] | None, File()] = None,
 ) -> dict:
@@ -374,7 +432,10 @@ async def parse_point_table_protocol(
     try:
         from .services.pointtable_excel import parse_protocol_batch
 
-        result = await run_in_threadpool(parse_protocol_batch, sources, direction)
+        result = await run_file_work(
+            "point_table", settings.point_table_max_in_flight,
+            parse_protocol_batch, sources, direction,
+        )
     except PointTableError as exc:
         raise HTTPException(422, str(exc)) from exc
     return result
@@ -382,7 +443,7 @@ async def parse_point_table_protocol(
 
 @app.post("/point-tables/generate")
 async def make_point_table(
-    body: PointTableGenerateRequest, user: AuthenticatedUser, db: DbDep,
+    body: PointTableGenerateRequest, user: AuthenticatedUser, db: DbDep, settings: SettingsDep,
 ) -> Response:
     if user is None:
         raise HTTPException(403, "需要登录账号")
@@ -390,11 +451,13 @@ async def make_point_table(
         if body.output_format == "xlsx":
             from .services.pointtable_workbook import generate_review_workbook
 
-            content, filename = await run_in_threadpool(
-                generate_review_workbook, body.direction, body.fields, body.points, body.devices)
+            generator = generate_review_workbook
         else:
-            content, filename = await run_in_threadpool(
-                generate_csv, body.direction, body.fields, body.points, body.devices)
+            generator = generate_csv
+        content, filename = await run_file_work(
+            "point_table", settings.point_table_max_in_flight,
+            generator, body.direction, body.fields, body.points, body.devices,
+        )
     except PointTableError as exc:
         raise HTTPException(422, str(exc)) from exc
     db.add(AuditLog(actor=user.id, action="point_table_generated", resource=body.direction,
@@ -438,6 +501,8 @@ async def health(settings: SettingsDep) -> dict:
         "version": __version__,
         "environment": settings.app_env,
         "llm_enabled": settings.llm_enabled,
+        "public_chat_enabled": settings.public_chat_enabled,
+        "knowledge_access_enabled": settings.knowledge_access_enabled,
         "local_llm_enabled": settings.local_llm_enabled,
         "local_llm_reachable": local_llm_reachable,
         "privacy_routing_enabled": settings.privacy_routing_enabled,
@@ -499,14 +564,15 @@ async def analyze_quiz(
         if len(data) > settings.max_upload_bytes:
             raise HTTPException(413, "图片超过大小限制")
         try:
-            raw_text = await run_in_threadpool(recognize_image, data)
+            raw_text = await run_file_work("ocr", settings.ocr_max_in_flight, recognize_image, data)
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(400, str(exc)) from exc
     else:
         raise HTTPException(400, "请上传题目截图或填写识别文字")
     try:
+        rag = RAGService(db, settings=settings, reader=_user)
         decision = (
-            await classify_question(raw_text, RAGService(db, settings=settings), settings)
+            await classify_question(raw_text, rag, settings)
             if settings.privacy_routing_enabled else None
         )
         public = decision is not None and decision.scope == "public"
@@ -515,8 +581,14 @@ async def analyze_quiz(
             raw_text,
             chunk_size=settings.chunk_size,
             overlap=settings.chunk_overlap,
-            llm_client=OpenAICompatibleClient(settings),
+            llm_client=OpenAICompatibleClient(
+                settings, local=(
+                    (settings.auto_public_chat or settings.approved_remote_payloads is not None)
+                    and not public
+                ),
+            ),
             visibility="public" if public else None,
+            rag=rag,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -532,20 +604,27 @@ async def chat(
     response: Response,
     user: AuthenticatedUser,
 ) -> ChatResponse:
+    return await _answer_chat(request, db, settings, response, user)
+
+
+async def _answer_chat(
+    request: ChatRequest, db: AsyncSession, settings: Settings, response: Response,
+    user: UserAccount | None, *, has_attachments: bool = False,
+) -> ChatResponse:
     # 限流放在最前面：被拒的请求不该产生会话、消息和模型调用。
     # 一次 /chat 可能触发多轮模型往返，是整套接口里最贵的那一个。
     user_id = user.id if user else request.user_id
     decision = await get_rate_limiter(settings).check(user_id)
     if not decision.allowed:
-        raise HTTPException(
+        raise RejectedBeforeProcessing(
             status.HTTP_429_TOO_MANY_REQUESTS,
             f"请求过于频繁，请 {decision.retry_after} 秒后重试",
             headers=decision.headers,
         )
     response.headers.update(decision.headers)
     try:
-        return await SupportAgent(db, settings).respond(
-            request.message, request.session_id, user_id
+        return await SupportAgent(db, settings, reader=user).respond(
+            request.message, request.session_id, user_id, has_attachments=has_attachments,
         )
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
@@ -565,6 +644,47 @@ async def ready(db: DbDep, settings: SettingsDep) -> dict:
             "instance": runtime_identity(settings)}
 
 
+IMAGE_CONTENT_TYPES = {"image/png", "image/jpeg", "image/webp"}
+PACK_EXTENSIONS = (".tar.gz", ".tgz", ".xlsx", ".csv")
+OAM_FOLLOWUP_PATTERN = re.compile(
+    r"(?i)(?:把|将)?\s*(?:\d*NB\d+|第\s*\d+\s*台|#\d+|通讯地址|波特率|串口|容量|视在功率|功率因数|SN|ESN|设备数量|台数|北向|南向|算法|配置包|备份包|还原包).{0,24}(?:改|换|设|调|加|减|增|删|去|填|重出|重新生成)"
+    r"|(?:增加到|减少到|扩到|换成|改成)\s*\d+\s*[台个]"
+    r"|重新出包|重新生成包|修改配置包"
+)
+
+
+def _is_pack_filename(filename: str | None) -> bool:
+    return (filename or "").strip().lower().endswith(PACK_EXTENSIONS)
+
+
+def _split_input_uploads(
+    uploads: list[UploadFile],
+) -> tuple[list[UploadFile], list[UploadFile]]:
+    image_uploads: list[UploadFile] = []
+    pack_uploads: list[UploadFile] = []
+    for upload in uploads:
+        if upload.content_type in IMAGE_CONTENT_TYPES:
+            image_uploads.append(upload)
+        elif _is_pack_filename(upload.filename):
+            pack_uploads.append(upload)
+        else:
+            raise HTTPException(
+                400, "请上传 PNG、JPG 或 WebP 图片，或数采E配置/点表文件（.tar.gz/.xlsx/.csv）"
+            )
+    if len(image_uploads) > 6:
+        raise HTTPException(400, "一次最多发送6张图片")
+    if len(pack_uploads) > 8:
+        raise HTTPException(400, "一次最多上传8个配置文件")
+    return image_uploads, pack_uploads
+
+
+def _pack_file_limit(filename: str | None, settings: Settings) -> int:
+    lower = (filename or "").strip().lower()
+    if lower.endswith((".tar.gz", ".tgz")):
+        return settings.max_oam_upload_bytes
+    return 10 * 1024 * 1024
+
+
 @app.post("/input", response_model=UnifiedInputResponse)
 async def unified_input(
     db: DbDep,
@@ -578,17 +698,27 @@ async def unified_input(
     x_request_id: Annotated[str | None, Header()] = None,
 ) -> UnifiedInputResponse:
     uploads = ([file] if file else []) + (files or [])
-    if len(uploads) > 6:
-        raise HTTPException(400, "一次最多发送6张图片")
+    image_uploads, pack_uploads = _split_input_uploads(uploads)
     digest = hashlib.sha256()
     digest.update(((message or "") + "\0" + (session_id or "")).encode())
     total = 0
-    for upload in uploads:
+    total_images = 0
+    for upload in image_uploads:
         data = await upload.read(settings.max_upload_bytes + 1)
         total += len(data)
-        if len(data) > settings.max_upload_bytes or total > 20 * 1024 * 1024:
+        total_images += len(data)
+        if len(data) > settings.max_upload_bytes or total_images > 20 * 1024 * 1024:
             raise HTTPException(413, "图片超过大小限制")
         digest.update((upload.content_type or "").encode() + b"\0")
+        digest.update(hashlib.sha256(data).digest())
+        await upload.seek(0)
+    for upload in pack_uploads:
+        limit = _pack_file_limit(upload.filename, settings)
+        data = await upload.read(limit + 1)
+        total += len(data)
+        if len(data) > limit or total > 40 * 1024 * 1024:
+            raise HTTPException(413, "配置文件超过大小限制")
+        digest.update((upload.filename or "").encode() + b"\0")
         digest.update(hashlib.sha256(data).digest())
         await upload.seek(0)
     result = await reliable_input(
@@ -598,63 +728,110 @@ async def unified_input(
                                      message, session_id),
         timeout=settings.input_timeout_seconds,
     )
-    return UnifiedInputResponse.model_validate(result)
+    validated = UnifiedInputResponse.model_validate(result)
+    turn = validated.chat or validated.quiz
+    if turn and turn.session_id:
+        await require_readable_history(db, settings.knowledge_access_enabled, user, turn.session_id)
+    return validated
 
 
 async def process_unified_input(
     db, settings, response, user, file=None, files=None, message=None, session_id=None,
 ) -> UnifiedInputResponse:
-    """Normalize image/text input, then route clear exam questions to quiz logic."""
+    """Normalize image/pack/text input, routing quiz, chat, or SmartLogger E pack build."""
     identity = user.id if user else "demo-user"
     if session_id and not await db.scalar(select(Conversation.id).where(
             Conversation.id == session_id, Conversation.user_id == identity)):
         raise HTTPException(404, "会话不存在")
     prompt = (message or "").strip()
     recognized = None
-    image_data = []
+    image_data: list[bytes] = []
+    pack_data: list[tuple[str, bytes]] = []
     uploads = ([file] if file else []) + (files or [])
-    image_texts = []
-    if uploads:
-        if len(uploads) > 6:
-            raise HTTPException(400, "一次最多发送6张图片")
-        total_bytes = 0
-        # Check the entire batch before running OCR or invoking any model.
-        image_data = []
-        for upload in uploads:
-            if upload.content_type not in {"image/png", "image/jpeg", "image/webp"}:
-                raise HTTPException(400, "请上传 PNG、JPG 或 WebP 图片")
+    image_uploads, pack_uploads = _split_input_uploads(uploads)
+    image_texts: list[str] = []
+
+    oam_ctx = await db.get(OamSessionContext, session_id) if session_id else None
+    is_oam_followup = bool(
+        oam_ctx is not None
+        and not pack_uploads
+        and OAM_FOLLOWUP_PATTERN.search(prompt)
+    )
+    is_oam_request = bool(pack_uploads) or is_oam_followup
+
+    if image_uploads or pack_uploads:
+        total_images = 0
+        total_all = 0
+        for upload in image_uploads:
             data = await upload.read(settings.max_upload_bytes + 1)
-            total_bytes += len(data)
-            if len(data) > settings.max_upload_bytes or total_bytes > 20 * 1024 * 1024:
+            total_images += len(data)
+            total_all += len(data)
+            if len(data) > settings.max_upload_bytes or total_images > 20 * 1024 * 1024:
                 raise HTTPException(413, "单张图片超过限制或图片合计超过20MB")
             image_data.append(data)
+        for upload in pack_uploads:
+            limit = _pack_file_limit(upload.filename, settings)
+            data = await upload.read(limit + 1)
+            total_all += len(data)
+            if len(data) > limit or total_all > 40 * 1024 * 1024:
+                raise HTTPException(413, "配置文件超过大小限制")
+            pack_data.append((Path(upload.filename or "attachment").name, data))
+
         for index, data in enumerate(image_data, 1):
             try:
-                text = (await run_in_threadpool(recognize_image, data)).strip()
+                text = (await run_file_work(
+                    "ocr", settings.ocr_max_in_flight, recognize_image, data
+                )).strip()
             except (ValueError, RuntimeError) as exc:
+                if is_oam_request:
+                    continue
                 raise HTTPException(400, f"第{index}张图片：{exc}") from exc
             if not text:
+                if is_oam_request:
+                    continue
                 raise HTTPException(400, f"第{index}张图片未识别到文字，请换清晰截图")
-            if len(text) > 4000:
+            if len(text) > 4000 and not is_oam_request:
                 raise HTTPException(400, f"第{index}张识别文字过长，请裁剪图片")
-            image_texts.append(text)
-        recognized = image_texts[0] if len(image_texts) == 1 else "\n\n".join(
-            f"【图片{index}】\n{text}" for index, text in enumerate(image_texts, 1))
+            image_texts.append(text[:4000])
+        if image_texts:
+            recognized = image_texts[0] if len(image_texts) == 1 else "\n\n".join(
+                f"【图片{index}】\n{text}" for index, text in enumerate(image_texts, 1))
     elif not prompt:
         raise HTTPException(400, "请输入问题或上传图片")
+
+    if is_oam_request:
+        return await _process_oam_pack_turn(
+            db=db,
+            settings=settings,
+            response=response,
+            user=user,
+            identity=identity,
+            session_id=session_id,
+            oam_ctx=oam_ctx,
+            prompt=prompt,
+            image_uploads=image_uploads,
+            image_data=image_data,
+            image_texts=image_texts,
+            recognized=recognized,
+            pack_data=pack_data,
+        )
+
     raw = recognized or prompt
     if not uploads and len(raw) > 4000:
         raise HTTPException(400, "识别文字过长，请裁剪图片或精简问题")
     issue_hint = any(word in prompt for word in ("客户", "现场", "告警", "报错", "排查", "故障"))
     if len(uploads) <= 1 and is_quiz(raw) and not issue_hint:
-        identity = user.id if user else "demo-user"
         decision = await get_rate_limiter(settings).check(identity)
         if not decision.allowed:
-            raise HTTPException(429, f"请求过于频繁，请 {decision.retry_after} 秒后重试",
-                                headers=decision.headers)
+            raise RejectedBeforeProcessing(
+                429, f"请求过于频繁，请 {decision.retry_after} 秒后重试",
+                headers=decision.headers,
+            )
         response.headers.update(decision.headers)
         result = await analyze_quiz(db, settings, user, recognized_text=raw)
-        saved = await SupportAgent(db, settings).save_quiz(raw, result, session_id, identity)
+        saved = await SupportAgent(db, settings, reader=user).save_quiz(
+            raw, result, session_id, identity
+        )
         await save_input_images(db, saved.user_message_id, uploads, image_data)
         result.session_id = saved.session_id
         result.message_id = saved.message_id
@@ -673,11 +850,242 @@ async def process_unified_input(
         combined = raw
     if len(combined) > 4000:
         raise HTTPException(400, "识别文字过长，请裁剪图片或精简问题")
-    result = await chat(ChatRequest(message=combined, session_id=session_id),
-                        db, settings, response, user)
+    result = await _answer_chat(
+        ChatRequest(message=combined, session_id=session_id),
+        db, settings, response, user, has_attachments=bool(uploads),
+    )
     if uploads:
         await save_input_images(db, result.user_message_id, uploads, image_data)
     return UnifiedInputResponse(kind="chat", recognized_text=recognized, chat=result)
+
+
+async def _process_oam_pack_turn(
+    *,
+    db: AsyncSession,
+    settings: Settings,
+    response: Response,
+    user: UserAccount | None,
+    identity: str,
+    session_id: str | None,
+    oam_ctx: OamSessionContext | None,
+    prompt: str,
+    image_uploads: list[UploadFile],
+    image_data: list[bytes],
+    image_texts: list[str],
+    recognized: str | None,
+    pack_data: list[tuple[str, bytes]],
+) -> UnifiedInputResponse:
+    decision = await get_rate_limiter(settings).check(identity)
+    if not decision.allowed:
+        raise RejectedBeforeProcessing(
+            429, f"请求过于频繁，请 {decision.retry_after} 秒后重试",
+            headers=decision.headers,
+        )
+    response.headers.update(decision.headers)
+
+    device_table_files: list[tuple[str, bytes]] = []
+    north_files: list[tuple[str, bytes]] = []
+    new_backup: tuple[str, bytes] | None = None
+    new_south_models: dict[str, bytes] = {}
+
+    for fname, data in pack_data:
+        try:
+            role = classify_pack_attachment(fname, data)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if role == "oam_backup":
+            new_backup = (fname, data)
+        elif role == "south_model":
+            new_south_models[fname] = data
+        elif role == "north_table":
+            north_files.append((fname, data))
+        elif role == "combined_workbook":
+            north_files.append((fname, data))
+            device_table_files.append((fname, data))
+        else:
+            device_table_files.append((fname, data))
+
+    # Ensure conversation + session context exist
+    if not session_id:
+        conv = Conversation(user_id=identity)
+        db.add(conv)
+        await db.flush()
+        session_id = conv.id
+    if oam_ctx is None:
+        oam_ctx = OamSessionContext(session_id=session_id, user_id=identity)
+        db.add(oam_ctx)
+
+    stored_models: dict[str, str] = {}
+    if oam_ctx.south_models_blob:
+        try:
+            stored_models = json.loads(oam_ctx.south_models_blob.decode("utf-8"))
+        except Exception:
+            stored_models = {}
+    for fname, mbytes in new_south_models.items():
+        stored_models[fname] = base64.b64encode(mbytes).decode("ascii")
+    oam_ctx.south_models_blob = json.dumps(stored_models, ensure_ascii=False).encode("utf-8")
+
+    if new_backup is not None:
+        oam_ctx.base_backup_name, oam_ctx.base_backup_data = new_backup
+    if north_files:
+        oam_ctx.north_name, oam_ctx.north_data = north_files[-1]
+    elif oam_ctx.north_name and oam_ctx.north_data:
+        north_files = [(oam_ctx.north_name, oam_ctx.north_data)]
+    oam_ctx.updated_at = utcnow()
+
+    attached_names = [f for f, _ in pack_data] + [u.filename or "image" for u in image_uploads]
+    user_summary = prompt or f"上传数采E配置资料：{', '.join(attached_names)}"
+    if prompt and attached_names:
+        user_summary = f"{prompt}\n[附件：{', '.join(attached_names)}]"
+    user_msg = Message(session_id=session_id, role="user", content=user_summary, citations=[])
+    db.add(user_msg)
+    await db.flush()
+    for pos, (upload, data) in enumerate(zip(image_uploads, image_data, strict=True)):
+        db.add(MessageImage(
+            message_id=user_msg.id, position=pos, content_type=upload.content_type, data=data
+        ))
+
+    if not oam_ctx.base_backup_data:
+        cached_parts = []
+        if stored_models:
+            cached_parts.append(f"南向点表：{', '.join(stored_models.keys())}")
+        if oam_ctx.north_name:
+            cached_parts.append(f"北向点表：{oam_ctx.north_name}")
+        cached_desc = "；".join(cached_parts) if cached_parts else "已记录设备信息"
+        reply = (
+            f"已接收并暂存（{cached_desc}）。请继续在对话框拖入从目标数采E导出的基础备份包 "
+            "`OAM_backup_*.tar.gz`（含证书和通道配置），收到后即可直接生成可导入的新配置包。"
+        )
+        bot_msg = Message(session_id=session_id, role="assistant", content=reply, citations=[])
+        db.add(bot_msg)
+        await db.commit()
+        return UnifiedInputResponse(
+            kind="chat",
+            recognized_text=recognized,
+            chat=ChatResponse(
+                session_id=session_id,
+                message_id=bot_msg.id,
+                user_message_id=user_msg.id,
+                status="needs_clarification",
+                answer=reply,
+                answer_source="tool",
+            ),
+        )
+
+    # Extract base devices & algo status from stored backup
+    with tarfile.open(fileobj=io.BytesIO(oam_ctx.base_backup_data), mode="r:gz") as base_tar:
+        idx = index_oam_tar(base_tar)
+        south_raw = base_tar.extractfile(idx["backup/device/south_device.xml"]).read()
+        base_devices = ET.fromstring(south_raw).findall("Tag")
+        base_algo_exists = "backup/algo_yaml/XN.yaml" in idx
+
+    previous_plan = (
+        DevicePlan.from_dict(oam_ctx.last_plan)
+        if isinstance(oam_ctx.last_plan, dict) and oam_ctx.last_plan.get("devices")
+        else None
+    )
+
+    llm_extractor = None
+    if settings.public_chat_enabled or settings.llm_enabled:
+        llm_extractor = OpenAICompatibleClient(settings, local=False).extract_oam_json
+    elif settings.local_llm_enabled:
+        llm_extractor = OpenAICompatibleClient(settings, local=True).extract_oam_json
+
+    try:
+        plan = await extract_device_plan(
+            prompt=prompt,
+            image_texts=image_texts,
+            device_table_files=device_table_files,
+            base_devices=base_devices,
+            base_algo_exists=base_algo_exists,
+            previous_plan=previous_plan,
+            llm_extractor=llm_extractor,
+        )
+        uploaded_models = [
+            compile_south_model(fname, base64.b64decode(b64))
+            for fname, b64 in stored_models.items()
+        ]
+        kb_models = list(scan_model_library(settings.knowledge_base_dir).values())
+        build_res = await run_file_work(
+            "point_table",
+            settings.point_table_max_in_flight,
+            lambda: build_oam_package(
+                base_backup_name=oam_ctx.base_backup_name or "OAM_backup.tar.gz",
+                base_backup_bytes=oam_ctx.base_backup_data,
+                plan=plan,
+                uploaded_models=uploaded_models,
+                kb_models=kb_models,
+                north_files=north_files,
+                prompt=prompt,
+            ),
+        )
+    except ValueError as exc:
+        bot_msg = Message(
+            session_id=session_id,
+            role="assistant",
+            content=f"数采E配置包解析受阻：{exc}",
+            citations=[],
+        )
+        db.add(bot_msg)
+        await db.commit()
+        return UnifiedInputResponse(
+            kind="chat",
+            recognized_text=recognized,
+            chat=ChatResponse(
+                session_id=session_id,
+                message_id=bot_msg.id,
+                user_message_id=user_msg.id,
+                status="needs_clarification",
+                answer=bot_msg.content,
+                answer_source="tool",
+            ),
+        )
+
+    oam_ctx.last_plan = build_res.plan.to_dict()
+    bot_msg = Message(
+        session_id=session_id,
+        role="assistant",
+        content=build_res.reply_markdown,
+        citations=[],
+    )
+    db.add(bot_msg)
+    await db.flush()
+    artifact = OamPackageArtifact(
+        session_id=session_id,
+        message_id=bot_msg.id,
+        user_id=identity,
+        filename=build_res.filename,
+        size_bytes=len(build_res.tar_bytes),
+        summary=build_res.summary,
+        data=build_res.tar_bytes,
+    )
+    db.add(artifact)
+    await db.commit()
+    trace_event(
+        "oam_pack_built",
+        south_devices=build_res.summary.get("south_devices", 0),
+        north_channels=len(build_res.summary.get("north_counts") or {}),
+        size_bytes=len(build_res.tar_bytes),
+    )
+    pkg_view = GeneratedPackageView(
+        id=artifact.id,
+        filename=artifact.filename,
+        size_bytes=artifact.size_bytes,
+        download_url=f"/oam-packages/{artifact.id}",
+    )
+    return UnifiedInputResponse(
+        kind="chat",
+        recognized_text=recognized,
+        chat=ChatResponse(
+            session_id=session_id,
+            message_id=bot_msg.id,
+            user_message_id=user_msg.id,
+            status="completed",
+            answer=build_res.reply_markdown,
+            answer_source="tool",
+            package=pkg_view,
+        ),
+    )
 
 
 async def save_input_images(db: AsyncSession, message_id: str | None,
@@ -753,6 +1161,7 @@ async def get_session(
     session_id: str,
     db: DbDep,
     user: AuthenticatedUser,
+    settings: SettingsDep,
     x_user_id: UserHeader = "demo-user",
 ) -> SessionResponse:
     conversation = await db.scalar(
@@ -765,26 +1174,79 @@ async def get_session(
     )
     if not conversation:
         raise HTTPException(404, "会话不存在")
+    await require_readable_history(db, settings.knowledge_access_enabled, user, session_id)
     messages = (
         await db.scalars(
             select(Message).where(Message.session_id == session_id).order_by(Message.created_at)
         )
     ).all()
-    images = {}
+    images: dict[str, list[MessageImageView]] = {}
+    packages: dict[str, list[GeneratedPackageView]] = {}
     if messages:
+        msg_ids = [message.id for message in messages]
         rows = (await db.execute(select(MessageImage.id, MessageImage.message_id,
                                        MessageImage.content_type).where(
-            MessageImage.message_id.in_([message.id for message in messages])
+            MessageImage.message_id.in_(msg_ids)
         ).order_by(MessageImage.position))).all()
         for image_id, message_id, content_type in rows:
             images.setdefault(message_id, []).append(
                 MessageImageView(id=image_id, content_type=content_type))
+        pkg_rows = (await db.execute(select(
+            OamPackageArtifact.id,
+            OamPackageArtifact.message_id,
+            OamPackageArtifact.filename,
+            OamPackageArtifact.size_bytes,
+        ).where(OamPackageArtifact.message_id.in_(msg_ids))
+        .order_by(OamPackageArtifact.created_at))).all()
+        for pkg_id, message_id, fname, sz in pkg_rows:
+            packages.setdefault(message_id, []).append(
+                GeneratedPackageView(
+                    id=pkg_id,
+                    filename=fname,
+                    size_bytes=sz,
+                    download_url=f"/oam-packages/{pkg_id}",
+                )
+            )
     return SessionResponse(
         id=conversation.id,
         user_id=conversation.user_id,
         created_at=conversation.created_at,
         messages=[MessageView.model_validate(message).model_copy(
-            update={"images": images.get(message.id, [])}) for message in messages],
+            update={
+                "images": images.get(message.id, []),
+                "packages": packages.get(message.id, []),
+            }) for message in messages],
+    )
+
+
+@app.get("/oam-packages/{package_id}")
+async def download_oam_package(
+    package_id: str,
+    db: DbDep,
+    user: AuthenticatedUser,
+    x_user_id: UserHeader = "demo-user",
+) -> Response:
+    filters = [] if user and user.role == "admin" else [
+        Conversation.user_id == (user.id if user else x_user_id)
+    ]
+    artifact = await db.scalar(
+        select(OamPackageArtifact)
+        .join(Conversation, OamPackageArtifact.session_id == Conversation.id)
+        .where(OamPackageArtifact.id == package_id, *filters)
+    )
+    if not artifact:
+        raise HTTPException(404, "配置包不存在")
+    return Response(
+        artifact.data,
+        media_type="application/gzip",
+        headers={
+            "Content-Disposition": (
+                "attachment; filename=\"OAM_backup.tar.gz\"; filename*=UTF-8''"
+                + quote(artifact.filename)
+            ),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -832,7 +1294,7 @@ async def evaluation(
 ) -> EvaluationResponse:
     # 评测集不进仓库：它是随知识库变化的，由调用方指定路径，避免接口写死一份语料。
     try:
-        run = await run_evaluation(db, Path(dataset_path), settings=settings)
+        run = await run_evaluation(db, Path(dataset_path), settings=settings, reader=_admin)
     except FileNotFoundError as exc:
         raise HTTPException(400, str(exc)) from exc
     return EvaluationResponse(

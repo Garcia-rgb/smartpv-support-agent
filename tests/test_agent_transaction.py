@@ -3,7 +3,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from support_agent.config import Settings
 from support_agent.models import Conversation, Message
 from support_agent.services.agent import SupportAgent

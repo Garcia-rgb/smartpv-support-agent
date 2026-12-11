@@ -5,7 +5,6 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from support_agent.models import ConsumedConfirmationToken
 from support_agent.services.security import create_confirmation_token
 

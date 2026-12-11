@@ -67,6 +67,11 @@ class UserCreateRequest(BaseModel):
     username: str = Field(min_length=3, max_length=32)
 
 
+class RegistrationRequest(UserCreateRequest):
+    password: str = Field(min_length=8, max_length=256)
+    invite_code: str = Field(min_length=1, max_length=128)
+
+
 class UserStatusRequest(BaseModel):
     active: bool
 
@@ -141,6 +146,9 @@ AnswerSource = Literal[
     "model",  # 模型自己的回答，没有引用也没有工具结果
     "policy",  # 服务端规则直接给的话术（拦截、追问、待确认）
     "fallback",  # 模型不可用时的降级话术
+    "app",  # 应用身份、能力和当前配置
+    "general",  # 通用模型回答或通用模式的可用性提示
+    "general_remote",  # 经本地隐私判断的公开通用回答
 ]
 
 
@@ -156,6 +164,13 @@ class Clarification(BaseModel):
     reason: Literal["missing_terminology", "unknown_foreign_terms"]
     # 客户端可以直接渲染成「建议补充」的条目。
     hints: list[str]
+
+
+class GeneratedPackageView(BaseModel):
+    id: str
+    filename: str
+    size_bytes: int
+    download_url: str
 
 
 class ChatResponse(BaseModel):
@@ -178,6 +193,7 @@ class ChatResponse(BaseModel):
     # 本次回答的依据来自两个及以上资料版本时，并列列出，由用户按现场版本取舍。
     # 为空表示依据集中在同一版本，不存在需要用户裁决的版本差异。
     conflicts: list[VersionConflict] = []
+    package: GeneratedPackageView | None = None
 
 
 class UnifiedInputResponse(BaseModel):
@@ -200,6 +216,7 @@ class MessageView(BaseModel):
     citations: list[dict]
     created_at: UtcDatetime
     images: list[MessageImageView] = Field(default_factory=list)
+    packages: list[GeneratedPackageView] = Field(default_factory=list)
 
 
 class SessionResponse(BaseModel):

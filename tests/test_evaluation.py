@@ -1,7 +1,6 @@
 import json
 
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from support_agent.config import Settings
 from support_agent.services.evaluation import (
     parse_sample,

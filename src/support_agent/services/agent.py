@@ -12,6 +12,7 @@
 """
 
 import re
+import time
 from dataclasses import dataclass, field
 
 from sqlalchemy import or_, select
@@ -19,7 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings, get_settings
-from ..models import AuditLog, Conversation, Message, MessageImage
+from ..models import AuditLog, Conversation, Message, MessageImage, UserAccount
+from ..observability import trace_event
 from ..schemas import (
     AnswerSource,
     ChatResponse,
@@ -29,6 +31,7 @@ from ..schemas import (
     PendingAction,
     VersionConflict,
 )
+from .admission import WorkBusy, admit
 from .agent_loop import (
     LoopResult,
     ToolCallRecord,
@@ -39,9 +42,11 @@ from .agent_loop import (
 from .business_skills import instructions, issue_state, select_skill, starts_issue
 from .engineering_intents import plan_engineering
 from .evidence import prepare_evidence_context
+from .general_questions import app_answer, general_question, must_stay_local, requires_knowledge
 from .industry import describe_facets
 from .input_routing import is_quiz
 from .issue_input import normalize_issue_input, prepare_screenshot_question
+from .knowledge_access import require_readable_history
 from .llm import LLMError, OpenAICompatibleClient
 from .local_model import RuleBasedLocalModel
 from .local_summary import summarize_local_retrieval
@@ -88,7 +93,8 @@ CLARIFICATION_HINTS = [
 ]
 # 单条历史消息最多回填多少字符，避免一次长会话把提示词撑爆。
 # 写进审计日志的参数原文长度上限。
-AUDIT_ARGUMENT_CHARS = 500
+PUBLIC_SESSION = "chat_scope_public"
+LOCAL_SESSION = "chat_scope_local"
 
 
 def conversation_context(
@@ -137,6 +143,7 @@ def conversation_context(
 # 这几个工具返回的是结构化事实；用它们答出来的结果，和「模型凭上下文自己说的」
 # 必须分开标注，否则评测无法区分「工具选对了」和「模型自由发挥」。
 BUSINESS_TOOLS = ("query_device", "calculator")
+AUDIT_TOOLS = {*BUSINESS_TOOLS, "search_knowledge_base", "modbus_parse", "register_decode"}
 
 
 def _used_business_tool(result: LoopResult) -> bool:
@@ -207,10 +214,17 @@ class TurnOutcome:
 class SupportAgent:
     """协调会话、Agent Loop、工具、RAG、模型调用和消息持久化。"""
 
-    def __init__(self, db: AsyncSession, settings: Settings, model: object | None = None) -> None:
+    def __init__(
+        self, db: AsyncSession, settings: Settings, model: object | None = None,
+        *, reader: UserAccount | None = None,
+    ) -> None:
         self.db = db
         self.settings = settings
-        self.rag = RAGService(db, settings=settings)
+        self.reader = reader
+        self.demo_device = (
+            not settings.knowledge_access_enabled and settings.app_env != "production"
+        )
+        self.rag = RAGService(db, settings=settings, reader=reader)
         self.llm = OpenAICompatibleClient(settings)
         self.local_llm = OpenAICompatibleClient(settings, local=True)
         # 隐私分流启用后，旧 Agent Loop 只能用本地模型处理结构化工具请求。
@@ -218,6 +232,45 @@ class SupportAgent:
             RuleBasedLocalModel()
             if settings.privacy_routing_enabled
             else (self.llm if settings.llm_enabled else RuleBasedLocalModel())
+        )
+
+    async def _general_turn(
+        self, question: str, history: list[dict[str, str]], *, allow_approved_remote: bool = False,
+        public_candidate: bool = False,
+    ) -> TurnOutcome:
+        if not question:
+            return TurnOutcome("needs_clarification", "请在「通用：」后输入你的问题。", "general")
+        if public_candidate and not must_stay_local(question):
+            if await self.local_llm.classify_public(question):
+                try:
+                    answer = await self.llm.answer_general(question, routed_public=True)
+                except LLMError as exc:
+                    trace_event(
+                        "model_fallback", source="deepseek", target="local", reason=exc.category,
+                    )
+                else:
+                    return TurnOutcome("completed", answer, "general_remote")
+        models = [self.local_llm]
+        if allow_approved_remote and self.settings.approved_remote_payloads is not None:
+            models.append(self.llm)
+        for model in models:
+            if model.enabled:
+                try:
+                    answer = await model.answer_general(question, history if model.local else None)
+                except LLMError as exc:
+                    if exc.category != "unapproved_payload":
+                        return TurnOutcome(
+                            "degraded",
+                            str(exc) if exc.category in {"budget", "input_limit"}
+                            else "通用问答模型暂时无法回答，请稍后重试。",
+                            "general",
+                            retryable=exc.retryable,
+                        )
+                else:
+                    return TurnOutcome("completed", answer, "general")
+        return TurnOutcome(
+            "degraded", "当前实例未启用可用于这条通用问题的生成模型。"
+            "我可以回答应用功能和模型配置、做简单计算，并根据光伏资料协助排查。", "general",
         )
 
     async def _privacy_knowledge_turn(
@@ -228,6 +281,7 @@ class SupportAgent:
         """模型调用前确定资料边界；公开调用绝不带历史或内部片段。"""
         question = question or text
         decision = await classify_question(text, self.rag, self.settings)
+        trace_event("privacy_decision", source="knowledge", scope=decision.scope)
         if decision.scope == "public":
             hits = self.evidence_hits(decision.public_hits, self.settings)
             contexts = self.evidence_contexts(question, hits, self.settings)
@@ -237,7 +291,12 @@ class SupportAgent:
                 try:
                     answer = await model.answer(question, contexts)
                 except LLMError:
-                    pass
+                    if model is self.llm and self.settings.approved_remote_payloads is not None:
+                        if self.local_llm.enabled:
+                            try:
+                                answer = await self.local_llm.answer(question, contexts)
+                            except LLMError:
+                                pass
             return TurnOutcome(
                 status="completed",
                 answer=answer,
@@ -248,18 +307,26 @@ class SupportAgent:
                 privacy_scope="public",
             )
 
-        # 内部问题可检索两类资料；按当前用户授权仅发送本次问题和命中片段。
+        # 启用外发审批时，内部问题使用本地模型或检索摘要。
+        private_model = (
+            self.local_llm
+            if self.settings.auto_public_chat or self.settings.approved_remote_payloads is not None
+            else self.llm
+        )
         hits = await self.retrieve(text)
         if hits and hits[0].score >= self.settings.grounded_answer_min_score:
             hits = self.evidence_hits(hits, self.settings)
             answer = summarize_local_retrieval(text, hits)
-            if self.llm.enabled:
+            if private_model.enabled:
                 try:
-                    answer = await self.llm.answer(
+                    answer = await private_model.answer(
                         question, self.evidence_contexts(question, hits, self.settings)
                     )
-                except LLMError:
-                    pass
+                except LLMError as exc:
+                    trace_event(
+                        "model_fallback", source="local" if private_model.local else "remote",
+                        target="retrieval", reason=exc.category,
+                    )
             return TurnOutcome(
                 status="completed",
                 answer=answer,
@@ -274,9 +341,9 @@ class SupportAgent:
             hits = self.evidence_hits(hits, self.settings)
             answer = general_checks()
             status = "completed"
-            if self.llm.enabled:
+            if private_model.enabled:
                 try:
-                    answer = await self.llm.answer(
+                    answer = await private_model.answer(
                         question, self.evidence_contexts(question, hits, self.settings)
                     )
                 except LLMError:
@@ -292,7 +359,10 @@ class SupportAgent:
 
         safe_query = safe_web_query(text)
         results = []
-        if safe_query:
+        if (
+            safe_query and not self.settings.auto_public_chat
+            and self.settings.approved_remote_payloads is None
+        ):
             try:
                 results = await search_public_web(safe_query, self.settings)
             except (ValueError, OSError):
@@ -335,16 +405,40 @@ class SupportAgent:
 
     async def _conversation(self, session_id: str | None, user_id: str) -> Conversation:
         """读取已有会话或创建新会话，同时检查会话归属。"""
-        conversation = await self.db.get(Conversation, session_id) if session_id else None
+        conversation = (
+            await self.db.get(
+                Conversation, session_id, with_for_update=self.settings.auto_public_chat
+            )
+            if session_id else None
+        )
         if conversation and conversation.user_id != user_id:
             raise PermissionError("无权访问该会话")
         if session_id and not conversation:
             raise LookupError("会话不存在")
+        if session_id:
+            await require_readable_history(
+                self.db, self.settings.knowledge_access_enabled, self.reader, session_id,
+            )
         if not conversation:
             conversation = Conversation(user_id=user_id)
             self.db.add(conversation)
             await self.db.flush()
         return conversation
+
+    async def _public_candidate(self, session_id: str, message_id: str) -> bool:
+        scope = await self.db.scalar(
+            select(AuditLog.action).where(
+                AuditLog.resource == session_id,
+                AuditLog.action.in_((PUBLIC_SESSION, LOCAL_SESSION)),
+            ).order_by((AuditLog.action == LOCAL_SESSION).desc()).limit(1)
+        )
+        if scope is not None:
+            return scope == PUBLIC_SESSION
+        previous_message = await self.db.scalar(
+            select(Message.id).where(Message.session_id == session_id, Message.id != message_id)
+            .limit(1)
+        )
+        return previous_message is None
 
     async def _save_message(
         self, session_id: str, role: str, content: str, citations: list[dict] | None = None
@@ -423,6 +517,7 @@ class SupportAgent:
         评测的检索层也走这里，因此它评的是线上真实用的那一次检索，
         而不是「另写一个不带 corpus_id 的 search」。
         """
+        started = time.monotonic()
         hits = []
         for variant in query_variants(query):
             candidates = await self.rag.search(
@@ -447,7 +542,12 @@ class SupportAgent:
                 )
                 for h in candidates
             )
-        return _dedupe_hits(hits, self.settings.retrieval_top_k)
+        selected = _dedupe_hits(hits, self.settings.retrieval_top_k)
+        trace_event(
+            "knowledge_retrieval", hits=len(selected),
+            elapsed_ms=round((time.monotonic() - started) * 1000, 2),
+        )
+        return selected
 
     @staticmethod
     def evidence_hits(hits: list[SearchHit], settings: Settings | None = None) -> list[SearchHit]:
@@ -555,9 +655,9 @@ class SupportAgent:
                     "stopped_reason": result.stopped_reason,
                     "tools": [
                         {
-                            "name": record.name,
+                            "name": record.name if record.name in AUDIT_TOOLS else "unknown",
                             "ok": record.ok,
-                            "arguments": record.arguments[:AUDIT_ARGUMENT_CHARS],
+                            "error_kind": record.error_kind,
                         }
                         for record in result.tool_calls
                     ],
@@ -565,7 +665,9 @@ class SupportAgent:
             )
         )
 
-    async def run_turn(self, text: str, history: list[dict[str, str]]) -> TurnOutcome:
+    async def run_turn(
+        self, text: str, history: list[dict[str, str]], *, public_candidate: bool = False
+    ) -> TurnOutcome:
         """跑一轮完整链路并判定终态，**不写数据库**。
 
         出口有六种状态（见 `schemas.ChatStatus`）。状态一律由服务端判定：
@@ -583,6 +685,13 @@ class SupportAgent:
                 blocked=True,
             )
 
+        if answer := app_answer(text, self.settings):
+            return TurnOutcome("completed", answer, "app")
+        if (question := general_question(text)) is not None:
+            return await self._general_turn(
+                question, history, allow_approved_remote=True, public_candidate=public_candidate,
+            )
+
         plan = plan_engineering(text, history)
         if plan:
             if plan.error:
@@ -595,7 +704,7 @@ class SupportAgent:
             result = await run_agent_loop(
                 RuleBasedLocalModel(),
                 text,
-                registry=build_tool_registry(),
+                registry=build_tool_registry(demo_device=self.demo_device),
                 history=history,
                 max_rounds=2,
             )
@@ -635,13 +744,24 @@ class SupportAgent:
                 answer_source="policy",
             )
 
+        if not self.demo_device and DEVICE_SN_PATTERN.search(text) and _local_tool_request(text):
+            return TurnOutcome("needs_clarification", "当前未接入实时设备档案。", "policy")
+
         # History keeps the full input; retrieval and generation use the fault summary.
         question = normalize_issue_input(text)
         text = normalize_issue_input(text, include_fields=False)
 
         if self.settings.privacy_routing_enabled and not _local_tool_request(text):
             retrieval, contextual_question = conversation_context(question, history, self.settings)
-            return await self._privacy_knowledge_turn(retrieval, contextual_question)
+            turn = await self._privacy_knowledge_turn(retrieval, contextual_question)
+            if (
+                turn.status == "failed" and self.local_llm.enabled
+                and not requires_knowledge(retrieval)
+            ):
+                return await self._general_turn(
+                    question, history, public_candidate=public_candidate,
+                )
+            return turn
 
         # 语料范围判定必须前置。实测模型遇到明显跑题的问题（「Python 怎么装环境」）
         # 根本不会去调检索工具，它直接凭「我是光伏助手」拒答——于是下面那句
@@ -671,7 +791,9 @@ class SupportAgent:
                 )
 
         retrieved: list[SearchHit] = []
-        registry = build_support_registry(self._knowledge_searcher(retrieved))
+        registry = build_support_registry(
+            self._knowledge_searcher(retrieved), demo_device=self.demo_device,
+        )
         result = await run_agent_loop(
             self.model,
             text,
@@ -733,10 +855,19 @@ class SupportAgent:
             else None
         )
         public = decision is not None and decision.scope == "public"
+        private_model_only = (
+            self.settings.auto_public_chat or self.settings.approved_remote_payloads is not None
+        )
+        model = (
+            self.local_llm
+            if private_model_only and not public
+            else self.llm
+        )
         result = await answer_question(
             self.db,
             text,
-            llm_client=self.llm,
+            llm_client=model,
+            rag=self.rag,
             visibility="public" if public else None,
         )
         if result.selected_options:
@@ -768,6 +899,8 @@ class SupportAgent:
                 detail={"status": quiz.status},
             )
         )
+        if self.settings.auto_public_chat:
+            self.db.add(AuditLog(actor=user_id, action=LOCAL_SESSION, resource=conversation.id))
         await self.db.commit()
         return ChatResponse(
             session_id=conversation.id,
@@ -780,7 +913,9 @@ class SupportAgent:
             privacy_scope=privacy_scope,
         )
 
-    async def respond(self, text: str, session_id: str | None, user_id: str) -> ChatResponse:
+    async def respond(
+        self, text: str, session_id: str | None, user_id: str, *, has_attachments: bool = False
+    ) -> ChatResponse:
         """处理一轮用户消息：跑 Agent Loop，并把用户消息和最终回答一起保存。
 
         判定全部交给 `run_turn`，这里只负责三件带副作用的事：
@@ -827,9 +962,12 @@ class SupportAgent:
                 recovered = []
                 for image in images:
                     try:
-                        raw = await run_in_threadpool(recognize_image, image.data)
+                        async with admit("ocr", self.settings.ocr_max_in_flight):
+                            raw = await run_in_threadpool(recognize_image, image.data)
                         prepared = prepare_screenshot_question(raw)
                         recovered.append(prepared)
+                    except WorkBusy:
+                        break
                     except (ValueError, RuntimeError):
                         continue
                 if recovered:
@@ -838,8 +976,27 @@ class SupportAgent:
                     )
         user_message = await self._save_message(conversation.id, "user", text)
 
-        outcome = await self.run_turn(text, history)
-        if self.settings.privacy_routing_enabled and outcome.privacy_scope is None:
+        public_candidate = (
+            self.settings.public_chat_enabled and not has_attachments
+            and not must_stay_local(text)
+            and await self._public_candidate(conversation.id, user_message.id)
+        )
+        outcome = await self.run_turn(text, history, public_candidate=public_candidate)
+        trace_event(
+            "turn_outcome", status=outcome.status, source=outcome.answer_source,
+            privacy_scope=outcome.privacy_scope, citations=len(outcome.citations),
+        )
+        if self.settings.auto_public_chat:
+            keep_public = public_candidate and outcome.answer_source in {"app", "general_remote"}
+            self.db.add(AuditLog(
+                actor=user_id, action=PUBLIC_SESSION if keep_public else LOCAL_SESSION,
+                resource=conversation.id,
+            ))
+        standalone = outcome.answer_source in {"app", "general", "general_remote"}
+        if (
+            self.settings.privacy_routing_enabled and outcome.privacy_scope is None
+            and not standalone
+        ):
             outcome.privacy_scope = "private"
 
         pending_action: PendingAction | None = None
@@ -860,7 +1017,9 @@ class SupportAgent:
             )
         if outcome.loop is not None:
             self._audit_tool_calls(user_id, conversation.id, outcome.loop)
-        skill = select_skill(text) or (select_skill(outcome.answer) if outcome.skill_id else None)
+        skill = None if standalone else (
+            select_skill(text) or (select_skill(outcome.answer) if outcome.skill_id else None)
+        )
         if skill:
             outcome.skill_id = skill.identifier
             self.db.add(

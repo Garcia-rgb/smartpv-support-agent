@@ -58,7 +58,7 @@ embedding_max_length = 512  # 向量编码器 token 截断长度，不是大模�
 agent_max_rounds = 5
 llm_temperature = 0.1
 local_llm_max_output_tokens = 384
-llm_max_output_tokens = 0  # 0：不额外指定远程输出上限，沿用提供方设置
+llm_max_output_tokens = 512  # 单次远程生成试点上限
 
 [versions]
 conflict_score_ratio = 0.85

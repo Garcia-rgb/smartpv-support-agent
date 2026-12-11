@@ -11,7 +11,6 @@ import sys
 
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-
 from support_agent.mcp_server import DEVICE_CATALOG_URI
 from support_agent.services.tools import MOCK_DEVICES
 

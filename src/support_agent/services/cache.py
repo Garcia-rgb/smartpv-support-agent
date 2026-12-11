@@ -458,6 +458,7 @@ async def load_hits_by_id(
     corpus_id: str | None,
     include_restricted: bool,
     visibility: str | None = None,
+    permission=None,
 ) -> list[tuple[DocumentChunk, SourceDocument, float]]:
     """按缓存的 id 回库取片段，过滤掉已不存在或已越权的记录。
 
@@ -467,13 +468,12 @@ async def load_hits_by_id(
     if not entries:
         return []
     ids = [chunk_id for chunk_id, _ in entries]
-    rows = (
-        await db.execute(
-            select(DocumentChunk, SourceDocument)
-            .join(SourceDocument, SourceDocument.id == DocumentChunk.document_id)
-            .where(DocumentChunk.id.in_(ids))
-        )
-    ).all()
+    query = select(DocumentChunk, SourceDocument).join(
+        SourceDocument, SourceDocument.id == DocumentChunk.document_id
+    ).where(DocumentChunk.id.in_(ids))
+    if permission is not None:
+        query = query.where(permission)
+    rows = (await db.execute(query)).all()
     found: dict[str, tuple[DocumentChunk, SourceDocument]] = {}
     for chunk, document in rows:
         metadata = chunk.chunk_metadata or {}

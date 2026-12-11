@@ -270,6 +270,7 @@
   .login-card input { width: 100%; padding: 10px 12px; border: 1px solid var(--line);
     border-radius: 9px; font: inherit; }
   .login-card > .primary { width: 100%; margin: 20px 0 0; }
+  .login-card > .ghost { width: 100%; margin-top: 8px; }
   .user-card { width: min(100%, 640px); max-height: 90vh; overflow: auto; }
   .user-create { display: flex; gap: 8px; align-items: end; }
   .user-create label { flex: 1 1 auto; min-width: 0; margin: 0; }
@@ -314,19 +315,61 @@
   .image-draft-card img { display:block; width:96px; height:68px; object-fit:contain; border:1px solid var(--line); border-radius:6px; }
   .image-draft-card button { padding:3px 8px; width:100%; font-size:12px; }
   .image-draft-cards .quiz-thumb { width:130px; max-height:150px; object-fit:contain; margin:0; }
+  .file-draft-badge {
+    width:96px; height:68px; border:1px solid var(--line); border-radius:6px;
+    background:#f4f7fa; display:flex; flex-direction:column; justify-content:center;
+    align-items:center; padding:6px; text-align:center; font-size:11px; color:#3c4a5a;
+  }
+  .file-draft-badge .ext { font-weight:700; color:var(--brand); font-size:11px; margin-bottom:2px; }
+  .file-draft-badge .fname {
+    width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px;
+  }
+  .user-file-chip {
+    display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:7px;
+    border:1px solid var(--line); background:#eef4f8; font-size:12px; color:#2b4156;
+  }
+  .pkg-card {
+    margin-top:10px; padding:10px 12px; border:1px solid #bfe0da; border-radius:10px;
+    background:var(--brand-soft); display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+  }
+  .pkg-card .pkg-meta { flex:1 1 200px; min-width:0; }
+  .pkg-card .pkg-name { font-weight:650; font-size:13px; color:#0b5a54; overflow-wrap:anywhere; }
+  .pkg-card .pkg-sub { font-size:12px; color:#3c5b57; }
+  .pkg-card a.pkg-dl {
+    border:0; background:var(--brand); color:#fff; border-radius:8px;
+    padding:7px 14px; font-size:13px; font-weight:600; text-decoration:none; white-space:nowrap;
+  }
+  .pkg-card a.pkg-dl:hover { opacity:.92; }
+  .composer-inner.dragover { border-color:var(--brand); background:#f5fbf9; }
 </style>
 </head>
 <body>
 <div class="login-screen" id="loginScreen">
   <form class="login-card" id="loginForm">
     <h1>登录技术支持助手</h1>
-    <p>请使用管理员分配的账号登录。</p>
+    <p id="loginHint" role="status">请输入账号和密码。</p>
     <label for="loginName">账号</label>
     <input id="loginName" name="username" value="admin" autocomplete="username" required>
     <label for="loginPassword">密码</label>
     <input id="loginPassword" name="password" type="password" autocomplete="current-password" required>
     <div class="err" id="loginError" role="alert"></div>
     <button class="primary" type="submit">登录</button>
+    <button class="ghost" id="openRegistration" type="button" hidden>注册账号</button>
+  </form>
+  <form class="login-card" id="registrationForm" hidden>
+    <h1>注册账号</h1>
+    <p>使用管理员提供的邀请码注册普通账号。</p>
+    <label for="registerName">账号（3 至 32 个字符）</label>
+    <input id="registerName" name="username" minlength="3" maxlength="32" autocomplete="username" required>
+    <label for="registerPassword">密码（至少 8 个字符）</label>
+    <input id="registerPassword" name="password" type="password" minlength="8" maxlength="256"
+           autocomplete="new-password" required>
+    <label for="registerInvite">邀请码</label>
+    <input id="registerInvite" name="invite_code" type="password" maxlength="128"
+           autocomplete="off" required>
+    <div class="err" id="registerError" role="alert"></div>
+    <button class="primary" type="submit">注册</button>
+    <button class="ghost" id="cancelRegistration" type="button">返回登录</button>
   </form>
 </div>
 <div class="login-screen" id="passwordScreen" hidden>
@@ -414,13 +457,13 @@
     <div class="composer">
       <div class="chips" id="chips"></div>
       <div class="workflow-panel" id="workflowPanel" hidden></div>
-      <div class="composer-inner">
+      <div class="composer-inner" id="composerInner">
         <div id="imageDrafts" hidden aria-live="polite"></div>
-        <textarea id="input" rows="1" placeholder="描述现场问题或粘贴学习题目（Enter 发送，Shift+Enter 换行）"></textarea>
+        <textarea id="input" rows="1" placeholder="描述现场问题、粘贴题目，或直接拖入数采E备份包(.tar.gz)/点表(.xlsx)/设备截图（Enter 发送）"></textarea>
         <div class="composer-foot">
           <span class="hint" id="hint">已连接本地服务</span>
-          <button class="ghost" id="quizBtn" type="button">📷 上传图片</button>
-          <input type="file" id="quizInput" hidden multiple accept="image/png,image/jpeg,image/webp">
+          <button class="ghost" id="quizBtn" type="button">📎 上传图片/文件</button>
+          <input type="file" id="quizInput" hidden multiple accept="image/png,image/jpeg,image/webp,.tar.gz,.tgz,.gz,.xlsx,.csv">
           <button class="primary" id="sendBtn">发送</button>
         </div>
       </div>
@@ -488,7 +531,56 @@ function showLogin() {
   $('opsScreen').hidden = true;
   $('loginScreen').hidden = false;
   $('loginPassword').value = '';
+  setRegistrationForm(false);
+  $('loginHint').textContent = '请输入账号和密码。';
+  $('openRegistration').hidden = true;
+  api('/auth/registration').then(({enabled}) => { $('openRegistration').hidden = !enabled; })
+    .catch(() => {});
 }
+
+function setRegistrationForm(open) {
+  $('registrationForm').reset();
+  $('registerError').textContent = '';
+  $('loginError').textContent = '';
+  $('loginForm').hidden = open;
+  $('registrationForm').hidden = !open;
+}
+
+$('openRegistration').onclick = function () {
+  setRegistrationForm(true);
+  $('registerName').focus();
+};
+$('cancelRegistration').onclick = function () {
+  setRegistrationForm(false);
+  $('loginName').focus();
+};
+$('registrationForm').onsubmit = async function (event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = form.querySelector('button[type="submit"]');
+  $('registerError').textContent = '';
+  submit.disabled = true;
+  $('cancelRegistration').disabled = true;
+  try {
+    const account = await api('/auth/register', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: $('registerName').value.trim(),
+        password: $('registerPassword').value,
+        invite_code: $('registerInvite').value.trim(),
+      }),
+    });
+    setRegistrationForm(false);
+    $('loginName').value = account.username;
+    $('loginPassword').value = '';
+    $('loginHint').textContent = '账号已注册，请用刚设置的密码登录。';
+    $('loginPassword').focus();
+  } catch (error) { $('registerError').textContent = error.message; }
+  finally {
+    submit.disabled = false;
+    $('cancelRegistration').disabled = false;
+  }
+};
 
 async function showApp(user) {
   state.role = user.role;
@@ -654,11 +746,14 @@ const SOURCE = {
   knowledge: '依据：本地资料摘要',
   tool: '依据：工具查询结果',
   model: '依据：模型自行作答，无引用',
+  app: '应用信息',
+  general: '通用问答 · 无资料引用',
+  general_remote: '通用问答 · DeepSeek',
 };
 
 function stateBlock(payload) {
   const tags = [];
-  if (payload.privacy_scope === 'private') tags.push({ text: '内部资料 · DeepSeek 整理', cls: '' });
+  if (payload.privacy_scope === 'private') tags.push({ text: '内部资料通道', cls: '' });
   if (payload.privacy_scope === 'public') tags.push({ text: '公开资料通道', cls: '' });
   const known = STATUS[payload.status];
   if (known) tags.push({ text: known.label, cls: known.cls });
@@ -703,6 +798,10 @@ function addBot(payload) {
   }
   if (payload.citations && payload.citations.length) body.appendChild(citesBlock(payload.citations));
   if (payload.pending_action) body.appendChild(pendingBlock(payload.pending_action));
+  const pkgs = (payload.packages && payload.packages.length)
+    ? payload.packages
+    : (payload.package ? [payload.package] : []);
+  pkgs.forEach(function (pkg) { body.appendChild(packageBlock(pkg)); });
   const nextAction = payload.next_action || ((payload.answer || '').startsWith('点表制作：') ? 'point_table' : null);
   if (nextAction) {
     const action = document.createElement('button'); action.className = 'ghost'; action.type = 'button';
@@ -833,6 +932,19 @@ function pendingBlock(action) {
   return box;
 }
 
+function packageBlock(pkg) {
+  const box = document.createElement('div');
+  box.className = 'pkg-card';
+  const kb = pkg.size_bytes >= 1024 * 1024
+    ? (pkg.size_bytes / 1024 / 1024).toFixed(2) + ' MB'
+    : (pkg.size_bytes / 1024).toFixed(1) + ' KB';
+  box.innerHTML =
+    '<div class="pkg-meta"><div class="pkg-name">📦 ' + esc(pkg.filename) + '</div>' +
+    '<div class="pkg-sub">已完成离线回读校验 · ' + esc(kb) + '</div></div>' +
+    '<a class="pkg-dl" href="' + esc(pkg.download_url) + '" download="' + esc(pkg.filename) + '">下载配置包</a>';
+  return box;
+}
+
 function feedbackBlock(messageId) {
   const box = document.createElement('div');
   box.className = 'feedback';
@@ -887,50 +999,83 @@ function addRecognitionEdit(target, recognized) {
 }
 
 const MAX_PENDING_IMAGES = 6;
+const MAX_PENDING_PACK_FILES = 8;
+function isPackFileName(name) { return /\.(tar\.gz|tgz|xlsx|csv)$/i.test(name || ''); }
+function packFileExtLabel(name) {
+  const m = /\.(tar\.gz|tgz|xlsx|csv)$/i.exec(name || '');
+  return m ? '.' + m[1].toUpperCase() : 'FILE';
+}
 function renderImageDrafts() {
   const box = $('imageDrafts');
   box.hidden = !state.pendingImages.length;
   box.innerHTML = '';
+  const imgCnt = state.pendingImages.filter(i => !i.isFile).length;
+  const fileCnt = state.pendingImages.filter(i => i.isFile).length;
   const note = document.createElement('div');
   note.className = 'hint';
-  note.textContent = '已添加 ' + state.pendingImages.length + ' 张图片，点击发送后统一分析（最多6张）';
+  note.textContent = '已添加 ' +
+    [imgCnt ? imgCnt + ' 张图片' : '', fileCnt ? fileCnt + ' 个文件' : ''].filter(Boolean).join('、') +
+    '，点击发送后统一处理';
   box.appendChild(note);
   const cards = document.createElement('div'); cards.className = 'image-draft-cards';
   state.pendingImages.forEach((item, index) => {
     const card = document.createElement('div'); card.className = 'image-draft-card';
-    const img = document.createElement('img'); img.src = item.url; img.alt = '待发送图片' + (index + 1);
+    let preview;
+    if (item.isFile) {
+      preview = document.createElement('div'); preview.className = 'file-draft-badge';
+      preview.title = item.file.name;
+      preview.innerHTML = '<div class="ext">' + esc(packFileExtLabel(item.file.name)) + '</div>' +
+        '<div class="fname">' + esc(item.file.name) + '</div>';
+    } else {
+      preview = document.createElement('img'); preview.src = item.url; preview.alt = '待发送图片' + (index + 1);
+    }
     const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'ghost';
     remove.textContent = '移除 ' + (index + 1); remove.disabled = state.busy;
     remove.onclick = () => {
       if (state.busy) return;
       state.retryInput = null;
-      URL.revokeObjectURL(item.url); state.pendingImages.splice(index, 1); renderImageDrafts();
+      if (item.url) URL.revokeObjectURL(item.url);
+      state.pendingImages.splice(index, 1); renderImageDrafts();
     };
-    card.append(img, remove); cards.appendChild(card);
+    card.append(preview, remove); cards.appendChild(card);
   });
   box.appendChild(cards);
 }
 function clearImageDrafts() {
   state.retryInput = null;
-  state.pendingImages.forEach(item => URL.revokeObjectURL(item.url));
+  state.pendingImages.forEach(item => { if (item.url) URL.revokeObjectURL(item.url); });
   state.pendingImages = []; renderImageDrafts();
 }
 function queueImages(files) {
   state.retryInput = null;
-  if (state.busy) { $('hint').textContent = '正在处理，请等待完成后再添加图片'; return; }
+  if (state.busy) { $('hint').textContent = '正在处理，请等待完成后再添加附件'; return; }
   let note = '';
   for (const file of files) {
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      note = '请使用 PNG、JPG 或 WebP 图片'; continue;
+    const isImg = ['image/png', 'image/jpeg', 'image/webp'].includes(file.type);
+    const isPack = !isImg && isPackFileName(file.name);
+    if (!isImg && !isPack) {
+      note = '请使用 PNG/JPG/WebP 图片，或 .tar.gz / .xlsx / .csv 文件'; continue;
     }
-    if (state.pendingImages.length >= MAX_PENDING_IMAGES) { note = '一次最多添加6张图片'; break; }
-    if (file.size > 10 * 1024 * 1024 || state.pendingImages.reduce((n,item)=>n+item.file.size,0)+file.size > 20*1024*1024) {
-      note = '单张图片最多10MB，合计最多20MB'; continue;
+    if (isImg) {
+      const curImgs = state.pendingImages.filter(i => !i.isFile);
+      if (curImgs.length >= MAX_PENDING_IMAGES) { note = '一次最多添加6张图片'; continue; }
+      if (file.size > 10 * 1024 * 1024 || curImgs.reduce((n, item) => n + item.file.size, 0) + file.size > 20 * 1024 * 1024) {
+        note = '单张图片最多10MB，图片合计最多20MB'; continue;
+      }
+      state.pendingImages.push({file, url: URL.createObjectURL(file), isFile: false});
+    } else {
+      const curPacks = state.pendingImages.filter(i => i.isFile);
+      if (curPacks.length >= MAX_PENDING_PACK_FILES) { note = '一次最多添加8个配置文件'; continue; }
+      const isTar = /\.(tar\.gz|tgz)$/i.test(file.name || '');
+      const cap = isTar ? 25 * 1024 * 1024 : 10 * 1024 * 1024;
+      if (file.size > cap || state.pendingImages.reduce((n, item) => n + item.file.size, 0) + file.size > 40 * 1024 * 1024) {
+        note = '备份包或点表文件超过大小限制'; continue;
+      }
+      state.pendingImages.push({file, url: '', isFile: true});
     }
-    state.pendingImages.push({file, url: URL.createObjectURL(file)});
   }
   renderImageDrafts();
-  $('hint').textContent = note || '图片已暂存，可以继续添加图片或文字，点击发送后提交';
+  $('hint').textContent = note || '附件已暂存，可以继续补充文件、截图或说明后点击发送';
   input.focus();
 }
 async function send(text, retryKey) {
@@ -945,15 +1090,22 @@ async function send(text, retryKey) {
   input.disabled = true; $('newBtn').disabled = true; renderImageDrafts();
   if (wrap.querySelector('.empty')) wrap.innerHTML = '';
   let preview;
+  const hasFiles = images.some(i => i.isFile);
   if (images.length) {
     preview = document.createElement('div'); preview.className = 'msg user';
-    preview.innerHTML = '<div class="avatar">我</div><div class="bubble">' + images.length + ' 张图片' +
+    preview.innerHTML = '<div class="avatar">我</div><div class="bubble">' + images.length + ' 个附件' +
       (caption ? '<div>' + esc(caption) + '</div>' : '') + '<div class="image-draft-cards"></div></div>';
-    images.forEach((item,index) => {
-      const img=document.createElement('img'); img.className='quiz-thumb'; img.alt='图片'+(index+1);
-      const url=URL.createObjectURL(item.file); img.src=url;
-      img.onload=img.onerror=()=>URL.revokeObjectURL(url);
-      preview.querySelector('.image-draft-cards').appendChild(img);
+    images.forEach((item, index) => {
+      if (item.isFile) {
+        const chip = document.createElement('div'); chip.className = 'user-file-chip';
+        chip.textContent = '📦 ' + item.file.name;
+        preview.querySelector('.image-draft-cards').appendChild(chip);
+      } else {
+        const img = document.createElement('img'); img.className = 'quiz-thumb'; img.alt = '图片' + (index + 1);
+        const url = URL.createObjectURL(item.file); img.src = url;
+        img.onload = img.onerror = () => URL.revokeObjectURL(url);
+        preview.querySelector('.image-draft-cards').appendChild(img);
+      }
     });
     wrap.appendChild(preview);
   } else addUser(caption);
@@ -965,14 +1117,16 @@ async function send(text, retryKey) {
     if (caption) body.append('message', caption);
     images.forEach(item => body.append('files', item.file));
     if (state.sessionId) body.append('session_id', state.sessionId);
-    $('hint').textContent = images.length ? '正在识别图片并检索资料…' : '正在检索资料并分析…';
+    $('hint').textContent = hasFiles
+      ? '正在解析点表并生成校验数采E配置包…'
+      : (images.length ? '正在识别图片并检索资料…' : '正在检索资料并分析…');
     const result = await api('/input', { method: 'POST', body, headers: { 'X-Request-Id': requestKey } });
     clearTyping();
     if (result.kind === 'quiz') addQuizResult(result.quiz);
     else {
       rememberSession(result.chat.session_id);
       const answer = addBot(result.chat);
-      if (images.length) addRecognitionEdit(answer, result.recognized_text);
+      if (result.recognized_text) addRecognitionEdit(answer, result.recognized_text);
       loadSessions();
     }
     $('hint').textContent = '已发送';
@@ -1083,7 +1237,7 @@ async function openSession(id, quiet = false) {
     wrap.innerHTML = '';
     session.messages.forEach(function (message) {
       if (message.role === 'user') addUser(message.content, message.images || []);
-      else addBot({ answer: message.content, citations: message.citations || [], message_id: message.id });
+      else addBot({ answer: message.content, citations: message.citations || [], packages: message.packages || [], message_id: message.id });
     });
     if (!session.messages.length) showEmpty();
     await loadSessions();
@@ -1100,9 +1254,12 @@ async function checkHealth() {
     $('health').textContent = '服务正常 · v' + (h.version || '?') + ' · ' + h.environment;
     const badge = $('modeBadge');
     if (h.privacy_routing_enabled) {
-      badge.textContent = '资料分库已开启 · DeepSeek ' + (h.llm_enabled ? '已配置' : '未配置');
-      badge.title = '本次问题和命中的资料片段会发送给 DeepSeek，不附带聊天历史';
-      badge.className = 'badge ' + (h.llm_enabled ? 'on' : 'off');
+      const modelMode = h.llm_enabled ? '远程模型已配置'
+        : (h.public_chat_enabled ? '通用 DeepSeek · 内部 Qwen'
+          : (h.local_llm_enabled ? '本地模型已配置' : '未启用生成模型'));
+      badge.textContent = '资料分库已开启 · ' + modelMode;
+      badge.title = '';
+      badge.className = 'badge ' + (h.llm_enabled || h.local_llm_enabled ? 'on' : 'off');
     } else if (h.llm_enabled) { badge.textContent = '大模型已接入'; badge.className = 'badge on'; }
     else { badge.textContent = '本地资料模式（远程模型已关闭）'; badge.className = 'badge off'; }
   } catch (e) {
@@ -1122,13 +1279,34 @@ $('quizInput').onchange = function (e) {
   e.target.value = '';
 };
 input.addEventListener('paste', function (e) {
-  const images = Array.from(e.clipboardData?.files || []).filter(f => f.type.startsWith('image/'));
-  if (images.length) { e.preventDefault(); queueImages(images); }
+  const attached = Array.from(e.clipboardData?.files || []).filter(
+    f => f.type.startsWith('image/') || isPackFileName(f.name)
+  );
+  if (attached.length) { e.preventDefault(); queueImages(attached); }
 });
 input.addEventListener('keydown', function (e) {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
 });
 input.addEventListener('input', function () { state.retryInput = null; autoGrow(); });
+if ($('composerInner')) {
+  ['composerInner', 'messages'].forEach(function (zoneId) {
+    const zone = $(zoneId);
+    if (!zone) return;
+    zone.addEventListener('dragover', function (e) {
+      e.preventDefault();
+      $('composerInner').classList.add('dragover');
+    });
+    zone.addEventListener('dragleave', function () {
+      $('composerInner').classList.remove('dragover');
+    });
+    zone.addEventListener('drop', function (e) {
+      e.preventDefault();
+      $('composerInner').classList.remove('dragover');
+      const dropped = Array.from(e.dataTransfer?.files || []);
+      if (dropped.length) queueImages(dropped);
+    });
+  });
+}
 $('newBtn').onclick = createConversation;
 function closeHistorySidebar() {
   $('appRoot').classList.remove('history-open');
@@ -1520,6 +1698,29 @@ async function loadOps() {
           ...(scope.value ? { visibility: scope.value } : {}) }, save);
         toggle.onclick = () => update({ enabled: !doc.enabled }, toggle);
         actions.append(save, toggle); row.appendChild(actions); box.appendChild(row);
+        if (data.knowledge_access_enabled) {
+          const label = document.createElement('label');
+          label.textContent = '授权账号（用逗号分隔，内部资料留空时仅管理员可查）';
+          const usernames = document.createElement('input');
+          usernames.value = (doc.authorized_usernames || []).join(', ');
+          label.appendChild(usernames);
+          fields.appendChild(label);
+          const grant = document.createElement('button');
+          grant.className = 'ghost';
+          grant.textContent = '保存资料授权';
+          grant.onclick = async () => {
+            grant.disabled = true;
+            try {
+              await api('/admin/documents/' + encodeURIComponent(doc.id) + '/access', {
+                method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ usernames: usernames.value.split(/[,，、\s]+/).filter(Boolean) }),
+              });
+              await loadOps();
+            } catch (error) { $('opsError').textContent = error.message; }
+            finally { grant.disabled = false; }
+          };
+          actions.appendChild(grant);
+        }
       });
       box.appendChild(opsPager(data.total));
     } else if (ops.tab === 'audit') {

@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 
 from ..models import InputReceipt
+from .admission import RejectedBeforeProcessing
 
 _locks = weakref.WeakValueDictionary()
 
@@ -51,6 +52,13 @@ async def reliable_input(db, owner, session, key, fingerprint, operation, timeou
             receipt.result = result.model_dump(mode="json")
             await db.commit()
             return receipt.result
+        except RejectedBeforeProcessing:
+            await db.rollback()
+            receipt = await db.get(InputReceipt, identifier)
+            if receipt is not None:
+                await db.delete(receipt)
+                await db.commit()
+            raise
         except BaseException as exc:
             await db.rollback()
             receipt = await db.get(InputReceipt, identifier)

@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import Settings, get_settings
-from ..models import DocumentChunk, SourceDocument
+from ..models import DocumentChunk, SourceDocument, UserAccount
 from ..schemas import Citation, VersionConflict
 from .cache import RetrievalCache, get_retrieval_cache, load_hits_by_id
 from .documents import PageText, checksum, chunk_pages, extract_pages
@@ -22,6 +22,7 @@ from .embeddings import (
     weighted_coverage,
 )
 from .industry import metadata_signals, query_facets
+from .knowledge_access import readable_chunk_clause
 from .knowledge_base import KnowledgeChunk, load_smartpv_corpus
 from .retrieval_quality import fallback_query, identity_adjustment
 from .semantic import EmbeddingBackend, get_embedding_backend
@@ -191,9 +192,11 @@ class RAGService:
         backend: EmbeddingBackend | None = None,
         cache: RetrievalCache | None = None,
         settings: Settings | None = None,
+        reader: UserAccount | None = None,
     ):
         self.db = db
         self.settings = settings or get_settings()
+        self.reader = reader
         self.chunk_size = self.settings.chunk_size if chunk_size is None else chunk_size
         self.overlap = self.settings.chunk_overlap if overlap is None else overlap
         # 入库和检索必须用同一个后端，否则存进去的向量和查询向量不在一个空间。
@@ -225,13 +228,7 @@ class RAGService:
         visibility: str | None = None,
     ) -> CorpusIndex:
         """读取权限范围内的片段，切词并统计词频（df）。"""
-        rows = (
-            await self.db.execute(
-                select(DocumentChunk, SourceDocument).join(
-                    SourceDocument, SourceDocument.id == DocumentChunk.document_id
-                )
-            )
-        ).all()
+        rows = await self.readable_chunk_rows()
         entries: list[tuple[DocumentChunk, SourceDocument, Counter[str], Counter[str]]] = []
         unit_df: Counter[str] = Counter()
         phrase_df: Counter[str] = Counter()
@@ -257,6 +254,17 @@ class RAGService:
             unit_df.update(chunk_units.keys())
             phrase_df.update(chunk_phrases.keys())
         return CorpusIndex(entries, unit_df, phrase_df)
+
+    async def readable_chunk_rows(self, *filters):
+        query = select(DocumentChunk, SourceDocument).join(
+            SourceDocument, SourceDocument.id == DocumentChunk.document_id
+        ).where(*filters)
+        if (permission := self._permission()) is not None:
+            query = query.where(permission)
+        return (await self.db.execute(query)).all()
+
+    def _permission(self):
+        return readable_chunk_clause(self.settings.knowledge_access_enabled, self.reader)
 
     async def corpus_scope_reason(
         self, query: str, *, corpus_id: str | None = None, include_restricted: bool = False
@@ -450,6 +458,9 @@ class RAGService:
             min_score,
             self.backend.signature,
             self.settings.tuning_snapshot()["fingerprint"],
+            (self.reader.id, self.reader.role)
+            if self.settings.knowledge_access_enabled and self.reader is not None
+            else ("public" if self.settings.knowledge_access_enabled else None),
         )
         cached = await self.cache.get(cache_parts)
         if cached is not None:
@@ -567,6 +578,7 @@ class RAGService:
             corpus_id=corpus_id,
             include_restricted=include_restricted,
             visibility=visibility,
+            permission=self._permission(),
         )
         return [SearchHit(chunk, document, score) for chunk, document, score in rows]
 

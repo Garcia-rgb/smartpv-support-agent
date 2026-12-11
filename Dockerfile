@@ -15,7 +15,7 @@ COPY src ./src
 # （FileNotFoundError: Forced include not found: /app/static）。
 COPY static ./static
 COPY config ./config
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir ".[quiz]"
 
 # 内置客户端页面：服务按「环境变量 → 仓库布局 → 当前工作目录 → 包内」的顺序查找，
 # 容器里的工作目录是 /app，所以上一步 COPY 进来的 static 就能被 GET / 命中。
@@ -26,8 +26,11 @@ RUN pip install --no-cache-dir .
 # HOME 一起改掉：不给的话它仍是 /root，个别库会去写一个不可写的目录。
 RUN useradd --create-home --uid 10001 appuser \
     && mkdir -p /app/operations /app/knowledge_base \
-    && chown -R appuser:appuser /app
-ENV HOME=/home/appuser
+    && chown appuser:appuser /app/operations /app/knowledge_base
+ENV HOME=/home/appuser \
+    DATABASE_URL=sqlite+aiosqlite:////app/operations/support_agent.db \
+    BACKUP_DIR=/app/operations/backups \
+    LOG_DIR=/app/operations/logs
 USER appuser
 
 # 知识库语料不进镜像：容器起来后用 POST /documents 或挂载目录导入。

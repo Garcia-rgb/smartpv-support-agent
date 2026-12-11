@@ -1,7 +1,6 @@
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from support_agent.config import Settings, get_settings
 from support_agent.main import app
 from support_agent.models import Conversation, UserAccount
@@ -22,6 +21,40 @@ def enable_auth() -> None:
     app.dependency_overrides[get_settings] = lambda: Settings(
         auth_enabled=True, confirmation_secret="test-secret"
     )
+
+
+async def test_registration_requires_invite_and_creates_only_regular_users(
+    client: httpx.AsyncClient, db_session: AsyncSession,
+) -> None:
+    payload = {
+        "username": "PilotUser",
+        "password": "test-pilot-password",
+        "invite_code": "valid-pilot-invite",
+        "role": "admin",
+    }
+    enable_auth()
+    assert (await client.get("/auth/registration")).json() == {"enabled": False}
+    assert (await client.post("/auth/register", json=payload)).status_code == 404
+
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        auth_enabled=True, confirmation_secret="test-secret",
+        registration_invite_code="valid-pilot-invite",
+    )
+    assert (await client.get("/auth/registration")).json() == {"enabled": True}
+    denied = await client.post("/auth/register", json={**payload, "invite_code": "wrong"})
+    assert denied.status_code == 403
+    created = await client.post("/auth/register", json=payload)
+    assert created.status_code == 201
+    assert created.json()["role"] == "user"
+    assert created.json()["username"] == "pilotuser"
+    assert (await client.post("/auth/register", json=payload)).status_code == 409
+    user = await db_session.scalar(select(UserAccount).where(UserAccount.username == "pilotuser"))
+    assert user is not None and user.password_hash != payload["password"]
+    login = await client.post(
+        "/auth/login", json={"username": "pilotuser", "password": payload["password"]}
+    )
+    assert login.status_code == 200
+    assert (await client.get("/admin/users")).status_code == 403
 
 
 async def test_admin_login_binds_identity_and_rejects_forged_user_id(

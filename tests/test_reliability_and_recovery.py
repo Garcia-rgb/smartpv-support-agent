@@ -7,9 +7,9 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import async_sessionmaker
-
 from support_agent.config import Settings
 from support_agent.schemas import UnifiedInputResponse
+from support_agent.services.admission import RejectedBeforeProcessing
 from support_agent.services.automatic_backup import automatic_backup
 from support_agent.services.backups import create_backup, restore_backup
 from support_agent.services.file_lock import file_lock
@@ -44,6 +44,17 @@ async def test_uncertain_execution_does_not_run_again(db_session):
     with pytest.raises(HTTPException, match="结果未确认"):
         await reliable_input(db_session, "alice", "s", "uncertain_12345678", "f", work)
     assert work.await_count == 1
+
+
+async def test_admission_rejection_allows_retry_with_same_id(db_session):
+    work = AsyncMock(side_effect=[RejectedBeforeProcessing(429, "busy"), answer()])
+    key = "busy_request_12345678"
+    with pytest.raises(HTTPException) as error:
+        await reliable_input(db_session, "alice", "s", key, "same", work)
+    assert error.value.status_code == 429
+    result = await reliable_input(db_session, "alice", "s", key, "same", work)
+    assert result == await reliable_input(db_session, "alice", "s", key, "same", work)
+    assert work.await_count == 2
 
 
 async def test_input_timeout_is_bounded_and_recorded(db_session):

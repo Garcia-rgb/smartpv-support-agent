@@ -2,7 +2,6 @@ import importlib
 
 import httpx
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
 from support_agent.config import Settings, get_settings
 from support_agent.db import get_db
 from support_agent.main import app

@@ -1,7 +1,6 @@
 from hashlib import sha256
 
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from support_agent.config import get_settings
 from support_agent.models import DocumentChunk, SourceDocument
 from support_agent.services.cache import get_retrieval_cache

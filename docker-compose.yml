@@ -9,14 +9,21 @@ services:
     environment:
       APP_ENV: ${DEPLOY_ENV:-docker}
       AUTH_ENABLED: "true"
+      KNOWLEDGE_ACCESS_ENABLED: "${KNOWLEDGE_ACCESS_ENABLED:-true}"
+      REGISTRATION_INVITE_CODE: "${REGISTRATION_INVITE_CODE:-}"
       BACKUP_DIR: /app/operations/backups
       LOG_DIR: /app/operations/logs
       DATABASE_URL: postgresql+asyncpg://agent:${POSTGRES_PASSWORD:-agent}@postgres:5432/agent
       REDIS_URL: redis://redis:6379/0
       CONFIRMATION_SECRET: ${CONFIRMATION_SECRET:-local-compose-secret}
       LLM_BASE_URL: ${LLM_BASE_URL:-}
-      LLM_API_KEY: ${LLM_API_KEY:-}
+      SMARTPV_SECRETS_DIR: ${SMARTPV_SECRETS_DIR:-}
+      SMARTPV_CREDENTIAL_PROFILE: ${SMARTPV_CREDENTIAL_PROFILE:-}
       LLM_MODEL: ${LLM_MODEL:-}
+      ALLOW_REMOTE_LLM: ${ALLOW_REMOTE_LLM:-false}
+      AUTO_PUBLIC_CHAT: ${AUTO_PUBLIC_CHAT:-false}
+      PRIVACY_ROUTING_ENABLED: "true"
+      APPROVED_REMOTE_PAYLOADS: "${APPROVED_REMOTE_PAYLOADS:-[]}"
       RETRIEVAL_CORPUS_ID: smartpv_v2
       # 向量后端。默认沿用哈希向量，容器开箱可用。
       # 要跑本地语义模型，把下面两行改成 onnx / 512，并取消本服务 volumes 里

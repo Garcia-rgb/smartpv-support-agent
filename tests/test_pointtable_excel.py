@@ -4,7 +4,6 @@ import zipfile
 from xml.etree import ElementTree as ET
 
 import pytest
-
 from support_agent.config import Settings, get_settings
 from support_agent.main import app
 from support_agent.models import UserAccount

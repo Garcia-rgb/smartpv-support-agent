@@ -30,7 +30,7 @@ from pathlib import Path
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import Settings
-from ..models import EvaluationRun
+from ..models import EvaluationRun, UserAccount
 from .agent import SupportAgent, TurnOutcome
 from .agent_loop import LoopResult
 from .rag import SearchHit
@@ -182,6 +182,8 @@ async def run_evaluation(
     dataset_path: Path,
     settings: Settings | None = None,
     model: object | None = None,
+    *,
+    reader: UserAccount | None = None,
 ) -> EvaluationRun:
     """跑一次分层评测，把逐条明细和总体结果保存到数据库。
 
@@ -196,7 +198,7 @@ async def run_evaluation(
         if line.strip()
     ]
     settings = settings or Settings()
-    agent = SupportAgent(db, settings, model=model)
+    agent = SupportAgent(db, settings, model=model, reader=reader)
 
     details = []
     passed = 0

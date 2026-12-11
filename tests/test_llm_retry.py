@@ -2,9 +2,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-
 from support_agent.config import Settings
-from support_agent.services.llm import AssistantTurn, LLMError, OpenAICompatibleClient
+from support_agent.services.llm import (
+    AssistantTurn,
+    LLMError,
+    OpenAICompatibleClient,
+    remote_payload_sha256,
+)
 
 
 def remote_settings() -> Settings:
@@ -25,6 +29,31 @@ def response(status_code: int, json: dict | None = None) -> httpx.Response:
 
 def successful_response(answer: str = "模型回答") -> httpx.Response:
     return response(200, {"choices": [{"message": {"content": answer}}]})
+
+
+async def test_remote_approval_applies_to_the_entire_payload() -> None:
+    with patch("support_agent.services.llm.httpx.AsyncClient") as client_class:
+        post = client_class.return_value.__aenter__.return_value.post
+        post.return_value = successful_response()
+        settings = remote_settings()
+        await OpenAICompatibleClient(settings).answer("公开问题", ["公开资料"])
+        digest = remote_payload_sha256(post.await_args.kwargs["json"])
+        post.reset_mock()
+        client_class.reset_mock()
+        approved = settings.model_copy(update={"approved_remote_payloads": (digest,)})
+        client = OpenAICompatibleClient(approved)
+
+        for prompt, sources in [
+            ("内部问题", ["公开资料"]),
+            ("公开问题", ["公开资料", "内部资料"]),
+        ]:
+            with pytest.raises(LLMError) as error:
+                await client.answer(prompt, sources)
+            assert error.value.category == "unapproved_payload"
+        client_class.assert_not_called()
+
+        assert await client.answer("公开问题", ["公开资料"]) == "模型回答"
+        post.assert_awaited_once()
 
 
 async def test_authentication_error_is_not_retried() -> None:
@@ -80,7 +109,8 @@ async def test_timeout_is_retried_and_can_recover() -> None:
 
     assert answer == "模型回答"
     assert post.await_count == 2
-    sleep.assert_awaited_once_with(1)
+    sleep.assert_awaited_once()
+    assert 1 <= sleep.await_args.args[0] <= 1.25
 
 
 async def test_invalid_response_is_not_retried() -> None:

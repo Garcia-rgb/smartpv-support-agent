@@ -29,6 +29,7 @@ from .services.auth import current_user
 from .services.backups import archive_source
 from .services.cache import get_retrieval_cache
 from .services.documents import PageText, chunk_pages
+from .services.knowledge_access import citations_allowed, readable_citation_ids
 from .services.rag import RAGService
 
 router = APIRouter(prefix="/service", tags=["服务工作台"])
@@ -53,8 +54,8 @@ async def owned_case(case_id: str, db: AsyncSession, user: UserAccount | None) -
     return case
 
 
-def view(case: ServiceCase) -> dict:
-    return {
+def view(case: ServiceCase, readable: set[str] | None = None) -> dict:
+    result = {
         key: getattr(case, key)
         for key in (
             "id",
@@ -72,6 +73,16 @@ def view(case: ServiceCase) -> dict:
             "session_id",
         )
     }
+    if not citations_allowed(case.citations or [], readable):
+        result.update(answer="", citations=[])
+    return result
+
+
+async def readable_case_citations(db, settings, user, cases):
+    return await readable_citation_ids(
+        db, settings.knowledge_access_enabled, user,
+        [citation for case in cases for citation in (case.citations or [])],
+    )
 
 
 class StartCase(BaseModel):
@@ -135,18 +146,19 @@ async def start_case(body: StartCase, db: DB, user: User) -> dict:
 
 
 @router.get("/cases")
-async def list_cases(db: DB, user: User) -> dict:
+async def list_cases(db: DB, user: User, settings: Config) -> dict:
     query = select(ServiceCase)
     if not (user and user.role == "admin"):
         query = query.where(ServiceCase.user_id == identity(user))
     rows = (await db.scalars(query.order_by(ServiceCase.created_at.desc()).limit(100))).all()
-    return {"items": [view(case) for case in rows]}
+    readable = await readable_case_citations(db, settings, user, rows)
+    return {"items": [view(case, readable) for case in rows]}
 
 
 @router.get("/cases/{case_id}")
-async def get_case(case_id: str, db: DB, user: User) -> dict:
+async def get_case(case_id: str, db: DB, user: User, settings: Config) -> dict:
     case = await owned_case(case_id, db, user)
-    result = view(case)
+    result = view(case, await readable_case_citations(db, settings, user, [case]))
     review = await db.scalar(select(ReviewedCase).where(ReviewedCase.service_case_id == case.id))
     result["review_status"] = review.status if review else None
     result["review_comment"] = review.comment if review else ""
@@ -186,7 +198,7 @@ async def next_step(case_id: str, db: DB, settings: Config, user: User) -> dict:
         "缺少设备类型或依据时先问清楚，并说明需要补充什么。"
     )
     # Separate generated conversation avoids mixing an unrelated earlier chat into a case.
-    result = await SupportAgent(db, settings).respond(prompt, None, identity(user))
+    result = await SupportAgent(db, settings, reader=user).respond(prompt, None, identity(user))
     changed = await db.execute(
         update(ServiceCase)
         .where(
@@ -204,11 +216,12 @@ async def next_step(case_id: str, db: DB, settings: Config, user: User) -> dict:
         raise HTTPException(409, "生成期间记录发生变化，请刷新并重新生成下一步")
     await db.commit()
     await db.refresh(case)
-    return {**view(case), "answer_status": result.status}
+    readable = await readable_case_citations(db, settings, user, [case])
+    return {**view(case, readable), "answer_status": result.status}
 
 
 @router.post("/cases/{case_id}/resolve")
-async def resolve(case_id: str, body: Resolution, db: DB, user: User) -> dict:
+async def resolve(case_id: str, body: Resolution, db: DB, user: User, settings: Config) -> dict:
     case = await owned_case(case_id, db, user)
     if not all(value.strip() for value in (body.cause, body.solution, body.verification)):
         raise HTTPException(422, "请填写实际原因、有效处理和验证结果")
@@ -221,7 +234,7 @@ async def resolve(case_id: str, body: Resolution, db: DB, user: User) -> dict:
         solution=body.solution.strip(),
         verification=body.verification.strip(),
     )
-    return view(case)
+    return view(case, await readable_case_citations(db, settings, user, [case]))
 
 
 @router.post("/cases/{case_id}/submit", status_code=201)
@@ -357,11 +370,12 @@ async def review_case(review_id: str, body: Review, db: DB, settings: Config, us
 
 @router.get("/cases/{case_id}/export")
 async def export(
-    case_id: str, db: DB, user: User, kind: Literal["report", "reply"] = "report"
+    case_id: str, db: DB, user: User, settings: Config, kind: Literal["report", "reply"] = "report"
 ) -> Response:
     case = await owned_case(case_id, db, user)
     text = case_text(case, kind)
-    if kind != "reply" and case.answer:
+    readable = await readable_case_citations(db, settings, user, [case])
+    if kind != "reply" and case.answer and citations_allowed(case.citations or [], readable):
         text += "\n## 最新排查建议（不等于验证结论）\n" + case.answer + "\n"
         if case.citations:
             text += "\n## 建议引用的资料\n" + "\n".join(

@@ -2,7 +2,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
-
 from support_agent.config import Settings
 from support_agent.models import AuditLog, Message
 from support_agent.services.agent import SupportAgent, TurnOutcome, conversation_context
