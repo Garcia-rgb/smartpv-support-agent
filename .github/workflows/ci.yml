@@ -32,6 +32,12 @@ jobs:
       - run: pytest --cov=support_agent --cov-report=term-missing
       - if: matrix.python-version == '3.12'
         run: python scripts/run_acceptance.py --output acceptance-report.json
+      - if: matrix.python-version == '3.12'
+        run: >-
+          python scripts/run_acceptance.py
+          --benchmark tests/fixtures/tier1_synthetic_benchmark.json
+          --min-route-acc 0.95 --min-recall-at-3 0.85 --min-safety-rate 1
+          --output tier1-benchmark-report.json
       # 自检只在主版本上跑一次：它要连库、探测缓存，重复三个版本没有额外信息。
       # 没配模型是 WARN 而非 FAIL，因此这里退出码为 0（见 cli._render）。
       - if: matrix.python-version == '3.12'

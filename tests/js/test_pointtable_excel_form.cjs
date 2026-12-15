@@ -43,10 +43,14 @@ const context = {
   fetch:async (path, options) => { calls.push(JSON.parse(options.body)); return {ok:true,blob:async()=>new Blob(['test'])}; },
 };
 vm.createContext(context);
-vm.runInContext(html.slice(html.indexOf('async function showPointTableForm()'),html.indexOf('function closeWorkflow()')),context);
+vm.runInContext(html.slice(html.indexOf('async function showPointTableForm('),html.indexOf('function closeWorkflow()')),context);
 (async () => {
   await context.showPointTableForm();
   ids.get('ptFile').files = [new File(['test'],'sample.xlsx')];
+  await ids.get('ptParse').onclick();
+  assert.equal(uploadedNames.length, 0);
+  assert(ids.get('ptError').textContent.includes('选择'));
+  ids.get('ptDirection').value = 'south';
   await ids.get('ptParse').onclick();
   assert(!ids.get('ptHead').innerHTML.includes('寄存器类型')); // 104 never renders Modbus controls.
   const inputs=ids.get('ptDevices').querySelectorAll('[data-field]');

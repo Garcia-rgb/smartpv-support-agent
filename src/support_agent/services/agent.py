@@ -14,6 +14,7 @@
 import re
 import time
 from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,8 +29,9 @@ from ..models import (
     OamSessionContext,
     UserAccount,
 )
-from ..observability import trace_event
+from ..observability import start_span, trace_event
 from ..schemas import (
+    ActionParams,
     AnswerSource,
     ChatResponse,
     ChatStatus,
@@ -46,7 +48,7 @@ from .agent_loop import (
     build_tool_registry,
     run_agent_loop,
 )
-from .business_skills import instructions, issue_state, select_skill, starts_issue
+from .business_skills import SKILLS, decide_skill, instructions, issue_state, starts_issue
 from .engineering_intents import parse_capacity_calc, plan_engineering
 from .evidence import prepare_evidence_context
 from .general_questions import app_answer, general_question, must_stay_local, requires_knowledge
@@ -60,14 +62,20 @@ from .local_summary import summarize_local_retrieval
 from .privacy import classify_question, safe_web_query, search_public_web
 from .quiz import QuizResponse, answer_question, recognize_image
 from .rag import RAGService, SearchHit
-from .retrieval_quality import applicability_note, identity_adjustment, query_variants
+from .reranker import score_candidates
+from .retrieval_quality import (
+    applicability_note,
+    identity_adjustment,
+    product_models,
+    query_variants,
+)
 from .security import create_confirmation_token, looks_like_prompt_injection
 from .telemetry_input import general_checks, platform_issue
 from .tools import (
     DEVICE_SN_PATTERN,
-    TICKET_KEYWORDS,
     has_structured_anchor,
     is_calculation_request,
+    is_ticket_creation_request,
 )
 
 INJECTION_ANSWER = "该请求可能试图绕过系统规则，我不能执行。你可以继续咨询公开的业务信息。"
@@ -158,9 +166,13 @@ def _used_business_tool(result: LoopResult) -> bool:
     return any(record.ok and record.name in BUSINESS_TOOLS for record in result.tool_calls)
 
 
+# 服务端注册的可确认写操作白名单；工单创建已下线，未注册动作一律拒绝。
+CONFIRMABLE_ACTIONS: dict[str, dict[str, Any]] = {}
+
+
 def _local_tool_request(text: str) -> bool:
-    """仅让明确的计算、建单或设备状态查询走本地工具流程。"""
-    if is_calculation_request(text) or any(word in text for word in TICKET_KEYWORDS):
+    """仅让明确的计算、发起工单或设备状态查询走本地工具流程。"""
+    if is_calculation_request(text) or is_ticket_creation_request(text):
         return True
     return bool(
         DEVICE_SN_PATTERN.search(text.upper())
@@ -215,7 +227,19 @@ class TurnOutcome:
     blocked: bool = False
     privacy_scope: str | None = None
     next_action: str | None = None
+    action_params: ActionParams | None = None
     skill_id: str | None = None
+
+
+def point_table_direction(text: str) -> Literal["south", "north"] | None:
+    """从用户输入提取唯一确定的点表方向；未指定或同时出现南北向则返回 None。"""
+    has_north = "北向" in text
+    has_south = "南向" in text
+    if has_north and not has_south:
+        return "north"
+    if has_south and not has_north:
+        return "south"
+    return None
 
 
 _PV_DOMAIN_RE = re.compile(
@@ -234,6 +258,8 @@ def _low_evidence_fallback(
     text: str, hits: list[SearchHit], default_answer: str | None = None
 ) -> str:
     weak_hits = [hit for hit in hits if hit.score >= 0.15][:2]
+    if not weak_hits and re.search(r"保修|质保|保固", text):
+        return default_answer or NO_EVIDENCE_ANSWER
     if not _PV_DOMAIN_RE.search(text):
         if default_answer is not None:
             return default_answer
@@ -330,7 +356,12 @@ class SupportAgent:
         if not question:
             return TurnOutcome("needs_clarification", "请在「通用：」后输入你的问题。", "general")
         if public_candidate and not must_stay_local(question):
-            if await self.local_llm.classify_public(question):
+            with start_span("smartpv.privacy.classify") as span:
+                public = await self.local_llm.classify_public(question)
+                if span is not None:
+                    span.set_attribute("privacy.scope", "public" if public else "private")
+            if public:
+                trace_event("privacy_decision", source="general", scope="public")
                 try:
                     answer = await self.llm.answer_general(question, routed_public=True)
                 except LLMError as exc:
@@ -353,6 +384,8 @@ class SupportAgent:
             models.append(self.llm)
         for model in models:
             if model.enabled:
+                if model.local:
+                    trace_event("privacy_decision", source="general", scope="private")
                 try:
                     answer = await model.answer_general(question, history if model.local else None)
                 except LLMError as exc:
@@ -377,10 +410,15 @@ class SupportAgent:
         self,
         text: str,
         question: str | None = None,
+        *,
+        skill_id: str | None = None,
     ) -> TurnOutcome:
         """模型调用前确定资料边界；公开调用绝不带历史或内部片段。"""
         question = question or text
-        decision = await classify_question(text, self.rag, self.settings)
+        with start_span("smartpv.privacy.classify") as span:
+            decision = await classify_question(text, self.rag, self.settings)
+            if span is not None:
+                span.set_attribute("privacy.scope", decision.scope)
         trace_event("privacy_decision", source="knowledge", scope=decision.scope)
         if decision.scope == "public":
             hits = self.evidence_hits(decision.public_hits, self.settings)
@@ -389,12 +427,14 @@ class SupportAgent:
             model = self.llm if self.settings.llm_enabled else self.local_llm
             if model.enabled:
                 try:
-                    answer = await model.answer(question, contexts)
+                    answer = await model.answer(question, contexts, skill_id=skill_id)
                 except LLMError:
                     if model is self.llm and self.settings.approved_remote_payloads is not None:
                         if self.local_llm.enabled:
                             try:
-                                answer = await self.local_llm.answer(question, contexts)
+                                answer = await self.local_llm.answer(
+                                    question, contexts, skill_id=skill_id
+                                )
                             except LLMError:
                                 pass
             return TurnOutcome(
@@ -405,6 +445,7 @@ class SupportAgent:
                 hits=hits,
                 conflicts=self.rag.detect_conflicts(hits, self.settings),
                 privacy_scope="public",
+                skill_id=skill_id,
             )
 
         # 启用外发审批时，内部问题使用本地模型或检索摘要。
@@ -413,14 +454,18 @@ class SupportAgent:
             if self.settings.auto_public_chat or self.settings.approved_remote_payloads is not None
             else self.llm
         )
-        hits = await self.retrieve(text)
+        if self.settings.agentic_rag_enabled:
+            private_model = self.local_llm
+        hits = await self.retrieve_with_rewrite(text)
         if hits and hits[0].score >= self.settings.grounded_answer_min_score:
             hits = self.evidence_hits(hits, self.settings)
             answer = summarize_local_retrieval(text, hits)
             if private_model.enabled:
                 try:
                     answer = await private_model.answer(
-                        question, self.evidence_contexts(question, hits, self.settings)
+                        question,
+                        self.evidence_contexts(question, hits, self.settings),
+                        skill_id=skill_id,
                     )
                 except LLMError as exc:
                     trace_event(
@@ -435,6 +480,7 @@ class SupportAgent:
                 hits=hits,
                 conflicts=self.rag.detect_conflicts(hits, self.settings),
                 privacy_scope="private",
+                skill_id=skill_id,
             )
 
         if platform_issue(question):
@@ -444,7 +490,9 @@ class SupportAgent:
             if private_model.enabled:
                 try:
                     answer = await private_model.answer(
-                        question, self.evidence_contexts(question, hits, self.settings)
+                        question,
+                        self.evidence_contexts(question, hits, self.settings),
+                        skill_id=skill_id,
                     )
                 except LLMError:
                     status = "degraded"
@@ -455,6 +503,7 @@ class SupportAgent:
                 citations=self.rag.citations(hits, self.settings),
                 hits=hits,
                 privacy_scope="private",
+                skill_id=skill_id,
             )
 
         safe_query = safe_web_query(text)
@@ -476,7 +525,7 @@ class SupportAgent:
                 for item in results
             ]
             try:
-                answer = await self.llm.answer(text, public_contexts)
+                answer = await self.llm.answer(text, public_contexts, skill_id=skill_id)
                 answer += "\n\n公开检索来源：\n" + "\n".join(
                     f"- {item['title']}：{item['url']}" for item in results[:3]
                 )
@@ -485,6 +534,7 @@ class SupportAgent:
                     answer=answer,
                     answer_source="knowledge",
                     privacy_scope="private",
+                    skill_id=skill_id,
                 )
             except LLMError:
                 pass
@@ -493,6 +543,7 @@ class SupportAgent:
             answer=_low_evidence_fallback(text, hits),
             answer_source="policy",
             privacy_scope="private",
+            skill_id=skill_id,
         )
 
     async def _conversation(self, session_id: str | None, user_id: str) -> Conversation:
@@ -612,15 +663,21 @@ class SupportAgent:
         started = time.monotonic()
         hits = []
         for variant in query_variants(query):
-            candidates = await self.rag.search(
-                variant,
-                max(
-                    self.settings.retrieval_candidate_min,
-                    self.settings.retrieval_top_k * self.settings.retrieval_candidate_multiplier,
-                ),
-                corpus_id=self.settings.retrieval_corpus_id,
-                min_score=self.settings.retrieval_min_score,
-            )
+            with start_span("smartpv.rag.retrieve") as span:
+                candidates = await self.rag.search(
+                    variant,
+                    max(
+                        self.settings.retrieval_candidate_min,
+                        self.settings.retrieval_top_k
+                        * self.settings.retrieval_candidate_multiplier,
+                        self.settings.reranker_candidate_k
+                        if self.settings.reranker_backend == "onnx" else 0,
+                    ),
+                    corpus_id=self.settings.retrieval_corpus_id,
+                    min_score=self.settings.retrieval_min_score,
+                )
+                if span is not None:
+                    span.set_attribute("rag.hits", len(candidates))
             # Canonical queries recover terminology, but original identities still govern rank.
             hits.extend(
                 SearchHit(
@@ -634,12 +691,61 @@ class SupportAgent:
                 )
                 for h in candidates
             )
-        selected = _dedupe_hits(hits, self.settings.retrieval_top_k)
+        selected = await self._rank_candidates(query, hits)
         trace_event(
             "knowledge_retrieval", hits=len(selected),
             elapsed_ms=round((time.monotonic() - started) * 1000, 2),
         )
         return selected
+
+    async def _rank_candidates(self, query: str, hits: list[SearchHit]) -> list[SearchHit]:
+        settings = self.settings
+        if settings.reranker_backend == "none":
+            return _dedupe_hits(hits, settings.retrieval_top_k)
+        candidate_limit = max(settings.reranker_candidate_k, settings.retrieval_top_k)
+        candidates = _dedupe_hits(hits, candidate_limit)
+        head = candidates[:settings.reranker_candidate_k]
+        scores = await score_candidates(settings, query, [hit.chunk.content for hit in head])
+        if scores is None:
+            return candidates[:settings.retrieval_top_k]
+        weight = settings.reranker_weight
+        ranked = [
+            SearchHit(hit.chunk, hit.document, (1 - weight) * hit.score + weight * score)
+            for hit, score in zip(head, scores, strict=True)
+        ]
+        return _dedupe_hits(ranked + candidates[len(head):], settings.retrieval_top_k)
+
+    async def retrieve_with_rewrite(self, query: str) -> list[SearchHit]:
+        hits = await self.retrieve(query)
+        settings = self.settings
+        if not settings.agentic_rag_enabled or not settings.agentic_max_rewrites:
+            return hits
+        if (hits and hits[0].score >= settings.agentic_rewrite_trigger_score
+                and not self.rag.detect_conflicts(hits, settings)):
+            return hits
+        if not _PV_DOMAIN_RE.search(query) or looks_like_prompt_injection(query):
+            return hits
+        alternatives = query_variants(query)[1:]
+        if self.local_llm.enabled:
+            try:
+                proposed = await self.local_llm.rewrite_query(query)
+                original_models = set(product_models(query))
+                original_numbers = set(re.findall(r"\d+", query))
+                alternatives = [
+                    term for term in proposed
+                    if set(product_models(term)) <= original_models
+                    and set(re.findall(r"\d+", term)) <= original_numbers
+                ] or alternatives
+            except LLMError as exc:
+                trace_event("rewrite_fallback", error_kind=exc.category)
+        if not alternatives:
+            return hits
+        trace_event("retrieval_rewrite")
+        expanded = list(hits)
+        for variant in alternatives[:2]:
+            if variant != query and not looks_like_prompt_injection(variant):
+                expanded.extend(await self.retrieve(f"{query}\n{variant}"))
+        return _dedupe_hits(expanded, settings.retrieval_top_k)
 
     @staticmethod
     def evidence_hits(hits: list[SearchHit], settings: Settings | None = None) -> list[SearchHit]:
@@ -694,7 +800,10 @@ class SupportAgent:
         """
 
         async def search(query: str) -> str:
-            hits = await self.retrieve(query)
+            if isinstance(self.model, RuleBasedLocalModel):
+                hits = await self.retrieve_with_rewrite(query)
+            else:
+                hits = await self.retrieve(query)
             if not hits:
                 return "知识库中没有找到相关依据。请如实告知用户无法回答，不要编造内容。"
             contexts = self.evidence_contexts(query, hits, self.settings)
@@ -711,49 +820,58 @@ class SupportAgent:
     def _confirmation(
         self, outcome: TurnOutcome, session_id: str, user_id: str, text: str
     ) -> PendingAction | None:
-        """把循环里被拦下的写操作转成一次人工确认请求。"""
+        """只为服务端白名单内注册的写操作签发确认请求；未注册动作一律拒绝。"""
         record = outcome.confirmation_record
-        if record is None:
+        if record is None or record.name not in CONFIRMABLE_ACTIONS:
             return None
+        spec = CONFIRMABLE_ACTIONS[record.name]
         arguments = record.parsed or {}
-        reason = arguments.get("reason") or text
         token = create_confirmation_token(
             {
-                "action": "create_ticket",
+                "action": record.name,
                 "session_id": session_id,
                 "user_id": user_id,
-                "device_sn": arguments.get("device_sn"),
-                "reason": reason,
+                **spec["payload"](arguments, text),
             },
             self.settings.confirmation_secret,
         )
         return PendingAction(
-            action="create_ticket",
+            action=record.name,
             confirmation_token=token,
-            summary=f"创建工单：{reason[:80]}",
+            summary=spec["summarize"](arguments, text),
         )
 
-    def _audit_tool_calls(self, user_id: str, session_id: str, result: LoopResult) -> None:
+    def _audit_tool_calls(
+        self,
+        user_id: str,
+        session_id: str,
+        result: LoopResult,
+        *,
+        message_id: str | None = None,
+    ) -> None:
         """把工具轨迹写进审计日志；消息表只保留对用户可见的对话内容。"""
         if not result.tool_calls:
             return
+        detail: dict[str, object] = {
+            "rounds": result.rounds,
+            "stopped_reason": result.stopped_reason,
+            "tools": [
+                {
+                    "name": record.name if record.name in AUDIT_TOOLS else "unknown",
+                    "ok": record.ok,
+                    "error_kind": record.error_kind,
+                }
+                for record in result.tool_calls
+            ],
+        }
+        if message_id:
+            detail["message_id"] = message_id
         self.db.add(
             AuditLog(
                 actor=user_id,
                 action="agent_loop_tool_calls",
                 resource=session_id,
-                detail={
-                    "rounds": result.rounds,
-                    "stopped_reason": result.stopped_reason,
-                    "tools": [
-                        {
-                            "name": record.name if record.name in AUDIT_TOOLS else "unknown",
-                            "ok": record.ok,
-                            "error_kind": record.error_kind,
-                        }
-                        for record in result.tool_calls
-                    ],
-                },
+                detail=detail,
             )
         )
 
@@ -825,7 +943,10 @@ class SupportAgent:
                 next_action=plan.name if not success else None,
             )
 
-        skill = select_skill(text)
+        skill_decision = decide_skill(text)
+        skill = skill_decision.skill if skill_decision is not None else None
+        if skill is not None:
+            trace_event("business_skill_activated", skill=skill.identifier)
         if skill and skill.identifier == "oam_pack":
             instructions(skill.identifier)
             return TurnOutcome(
@@ -853,10 +974,11 @@ class SupportAgent:
         if skill and skill.identifier == "point_table":
             # Load the packaged workflow, then dispatch the existing authenticated editor.
             instructions(skill.identifier)
+            direction_code = point_table_direction(text)
             direction = (
                 "北向"
-                if "北向" in text and "南向" not in text
-                else ("南向" if "南向" in text and "北向" not in text else "先选择南向或北向")
+                if direction_code == "north"
+                else ("南向" if direction_code == "south" else "先选择南向或北向")
             )
             return TurnOutcome(
                 status="completed",
@@ -865,10 +987,11 @@ class SupportAgent:
                 "我会提取原文点位；缺失项由你补充，再检查地址、数据类型、倍率和字序。\n"
                 "确认后生成下载文件，尚未写入现场设备。",
                 next_action="point_table",
+                action_params=ActionParams(direction=direction_code),
                 skill_id=skill.identifier,
             )
 
-        if any(word in text for word in TICKET_KEYWORDS):
+        if is_ticket_creation_request(text):
             return TurnOutcome(
                 status="completed",
                 answer="工单功能已取消，请使用现有企业App处理工单。"
@@ -885,7 +1008,9 @@ class SupportAgent:
 
         if self.settings.privacy_routing_enabled and not _local_tool_request(text):
             retrieval, contextual_question = conversation_context(question, history, self.settings)
-            turn = await self._privacy_knowledge_turn(retrieval, contextual_question)
+            turn = await self._privacy_knowledge_turn(
+                retrieval, contextual_question, skill_id=skill.identifier if skill else None
+            )
             can_remote_general = (
                 not self.local_llm.enabled
                 and self.llm.enabled
@@ -964,13 +1089,25 @@ class SupportAgent:
             outcome.answer_source = "fallback"
             outcome.retryable = result.retryable
         elif result.stopped_reason == "needs_confirmation":
-            # 写操作没有被执行，这里只是标出它，令牌由需要会话信息的调用方去签。
+            # 写操作没有被执行，只放行服务端白名单内注册动作；未注册动作直接拒绝。
             record = next((item for item in result.tool_calls if item.requires_confirmation), None)
             if record is not None:
-                outcome.status = "pending_confirmation"
-                outcome.answer_source = "policy"
-                outcome.answer = CONFIRMATION_ANSWER
-                outcome.confirmation_record = record
+                if record.name == "create_ticket":
+                    outcome.status = "completed"
+                    outcome.answer_source = "policy"
+                    outcome.answer = (
+                        "工单功能已取消，请使用现有企业App处理工单。"
+                        "这里可以继续协助排查问题和整理服务记录。"
+                    )
+                elif record.name not in CONFIRMABLE_ACTIONS:
+                    outcome.status = "failed"
+                    outcome.answer_source = "policy"
+                    outcome.answer = "该写操作未在服务端开放确认执行，已拒绝本次请求。"
+                else:
+                    outcome.status = "pending_confirmation"
+                    outcome.answer_source = "policy"
+                    outcome.answer = CONFIRMATION_ANSWER
+                    outcome.confirmation_record = record
         elif searched and not hits:
             # 检索过但没有任何依据时，服务端覆盖模型的话术，避免它凭记忆作答。
             outcome.answer = _low_evidence_fallback(text, hits, default_answer=NO_EVIDENCE_ANSWER)
@@ -983,6 +1120,12 @@ class SupportAgent:
                 outcome.citations = self.rag.citations(hits[:3], self.settings)
         elif _used_business_tool(result):
             outcome.answer_source = "tool"
+        if (
+            skill is not None
+            and outcome.answer_source in {"knowledge", "model", "policy"}
+            and not outcome.blocked
+        ):
+            outcome.skill_id = skill.identifier
         return outcome
 
     async def _try_quiz(self, text: str) -> tuple[str, QuizResponse, str | None] | None:
@@ -1160,28 +1303,39 @@ class SupportAgent:
                     detail={"root_message_id": user_message.id},
                 )
             )
-        if outcome.loop is not None:
-            self._audit_tool_calls(user_id, conversation.id, outcome.loop)
-        skill = None if standalone else (
-            select_skill(text) or (select_skill(outcome.answer) if outcome.skill_id else None)
-        )
-        if skill:
-            outcome.skill_id = skill.identifier
-            self.db.add(
-                AuditLog(
-                    actor=user_id,
-                    action="business_skill_activated",
-                    resource=conversation.id,
-                    detail={"skill": skill.identifier, "version": skill.version},
-                )
-            )
-
         assistant_message = await self._save_message(
             conversation.id,
             "assistant",
             outcome.answer,
             [citation.model_dump() for citation in outcome.citations],
         )
+        if outcome.loop is not None:
+            self._audit_tool_calls(
+                user_id,
+                conversation.id,
+                outcome.loop,
+                message_id=assistant_message.id,
+            )
+        skill = None if standalone or not outcome.skill_id else SKILLS.get(outcome.skill_id)
+        if skill:
+            outcome.skill_id = skill.identifier
+            detail: dict[str, object] = {
+                "skill": skill.identifier,
+                "version": skill.version,
+                "message_id": assistant_message.id,
+            }
+            if outcome.next_action:
+                detail["next_action"] = outcome.next_action
+            if outcome.action_params is not None:
+                detail["action_params"] = outcome.action_params.model_dump()
+            self.db.add(
+                AuditLog(
+                    actor=user_id,
+                    action="business_skill_activated",
+                    resource=conversation.id,
+                    detail=detail,
+                )
+            )
         try:
             await self.db.commit()
         except Exception:
@@ -1201,6 +1355,7 @@ class SupportAgent:
             retryable=outcome.retryable,
             conflicts=outcome.conflicts,
             next_action=outcome.next_action,
+            action_params=outcome.action_params,
             skill_id=outcome.skill_id,
         )
 

@@ -48,6 +48,7 @@ class Settings(BaseSettings, TuningParameters):
         return tuning_snapshot(self)
 
     app_env: str = "development"
+    auto_create_schema: bool | None = None
     backup_dir: str = ".backups"
     knowledge_base_dir: str = "knowledge_base"
     log_dir: str = ".logs"
@@ -78,6 +79,8 @@ class Settings(BaseSettings, TuningParameters):
     # 双资料库分流需显式开启；远程模型能否处理内部资料由当前业务规则决定。
     privacy_routing_enabled: bool = False
     local_llm_base_url: str | None = None
+    otel_exporter_otlp_endpoint: str | None = None
+    otel_service_name: str = "smartpv-support-agent"
     local_llm_model: str | None = None
     local_llm_api_key: str = "local"
     public_search_api_key: str | None = None
@@ -98,6 +101,7 @@ class Settings(BaseSettings, TuningParameters):
     model_breaker_failures: int = Field(default=5, ge=1, le=100)
     model_breaker_seconds: int = Field(default=30, ge=1, le=600)
     retrieval_corpus_id: str | None = None
+    reranker_model_path: Path | None = None
     input_timeout_seconds: float = Field(default=120, gt=0, le=600)
     automatic_backup_enabled: bool = True
     automatic_backup_interval_hours: float = Field(default=24, ge=1, le=8760)

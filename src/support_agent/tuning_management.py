@@ -1,5 +1,6 @@
 """Local, reversible migration of legacy algorithm values out of .env."""
 
+import json
 import os
 import re
 import uuid
@@ -38,7 +39,7 @@ def migrate_env(env_file: Path, config_file: Path) -> dict:
     for key, value in values.items():
         text = re.sub(
             rf"(?m)^({key}\s*=\s*)[^#\r\n]+",
-            lambda match, value=value: match[1] + str(value) + "  ",
+            lambda match, value=value: match[1] + json.dumps(value, ensure_ascii=False) + "  ",
             text,
         )
     text = "\n".join(line.rstrip() for line in text.splitlines()) + "\n"

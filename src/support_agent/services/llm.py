@@ -12,13 +12,14 @@ from typing import Any
 import httpx
 
 from ..config import Settings
-from ..observability import trace_event
+from ..observability import start_span, stream_emitter, trace_event
 from .admission import WorkBusy, admit
-from .business_skills import instructions, select_skill
-from .evidence import guard_failed_recommendations, prepare_evidence_context
+from .business_skills import SKILLS, instructions, select_skill
+from .evidence import failed_actions, guard_failed_recommendations, prepare_evidence_context
 from .model_limits import ModelBudget, get_breaker, usage_counts
 
 MAX_ATTEMPTS = 3
+_SKILL_UNSET: Any = object()
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
@@ -153,6 +154,38 @@ QUIZ_SYSTEM_PROMPT = (
 )
 
 
+async def _read_completion_stream(client, url, payload, headers, publish) -> dict[str, Any]:
+    content: list[str] = []
+    usage = None
+    complete = False
+    async with client.stream("POST", url, json=payload, headers=headers) as response:
+        response.raise_for_status()
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            value = line[5:].strip()
+            if value == "[DONE]":
+                complete = True
+                break
+            data = json.loads(value)
+            if not isinstance(data, dict):
+                raise ValueError("Invalid SSE chunk")
+            if isinstance(data.get("usage"), dict):
+                usage = data["usage"]
+            choices = data.get("choices")
+            if not choices or not isinstance(choices[0], dict):
+                continue
+            choice = choices[0]
+            delta = (choice.get("delta") or {}).get("content")
+            if isinstance(delta, str) and delta:
+                content.append(delta)
+                publish(delta)
+            complete |= bool(choice.get("finish_reason"))
+    if not complete or not content:
+        raise httpx.ReadError("Incomplete completion stream")
+    return {"choices": [{"message": {"content": "".join(content)}}], "usage": usage or {}}
+
+
 class OpenAICompatibleClient:
     """面向 OpenAI 兼容聊天接口的轻量适配器，不绑定具体模型厂商。"""
 
@@ -172,14 +205,20 @@ class OpenAICompatibleClient:
         except WorkBusy as exc:
             raise LLMError("模型处理繁忙，请稍后重试", "rate_limit", True) from exc
 
-    async def answer(self, question: str, contexts: list[str]) -> str:
+    async def answer(
+        self, question: str, contexts: list[str], *, skill_id: str | None = _SKILL_UNSET
+    ) -> str:
         """知识问答：把检索片段放进提示词，要求模型只依据片段作答。"""
         # 未配置远程模型时使用本地回答，保证开发与测试不依赖 API 密钥。
         if not self.enabled:
             return self.local_answer(contexts)
         contexts = [prepare_evidence_context(text) for text in contexts]
         prompt = "\n\n".join(f"[资料{i + 1}] {text}" for i, text in enumerate(contexts))
-        skill = select_skill(question)
+        skill = (
+            select_skill(question)
+            if skill_id is _SKILL_UNSET
+            else (SKILLS.get(skill_id) if skill_id else None)
+        )
         system_prompt = ANSWER_SYSTEM_PROMPT
         if skill:
             system_prompt += "\n\n业务处理规范：\n" + instructions(skill.identifier)
@@ -191,7 +230,8 @@ class OpenAICompatibleClient:
                 {"role": "user", "content": f"资料：\n{prompt}\n\n问题：{question}"},
             ],
         }
-        data = await self._chat(payload, purpose="knowledge")
+        has_failed = any(failed_actions(text) for text in contexts)
+        data = await self._chat(payload, purpose="knowledge", stream_tokens=not has_failed)
         content = self._first_message(data).get("content")
         if not isinstance(content, str) or not content:
             raise LLMError("模型回答不是非空字符串", "invalid_response", False)
@@ -223,6 +263,31 @@ class OpenAICompatibleClient:
         if not isinstance(content, str) or not content.strip():
             raise LLMError("模型回答不是非空字符串", "invalid_response", False)
         return content
+
+    async def rewrite_query(self, question: str) -> list[str]:
+        """Suggest short search terms using the configured loopback model only."""
+        if not self.local or not self.enabled:
+            return []
+        data = await self._chat({
+            "model": self.settings.local_llm_model, "temperature": 0, "max_tokens": 96,
+            "messages": [
+                {"role": "system", "content": (
+                    "将用户问题改写为一至两条光伏文档检索关键词。"
+                    "保持型号、版本、地址和意图。只输出 JSON 字符串数组，不回答问题。"
+                )},
+                {"role": "user", "content": question[:1000]},
+            ],
+        }, purpose="retrieval_rewrite")
+        content = self._first_message(data).get("content")
+        try:
+            values = json.loads(content) if isinstance(content, str) else None
+        except ValueError:
+            return []
+        if not isinstance(values, list) or not 1 <= len(values) <= 2:
+            return []
+        if any(not isinstance(v, str) or not 1 <= len(v.strip()) <= 80 for v in values):
+            return []
+        return list(dict.fromkeys(value.strip() for value in values))
 
     async def classify_public(self, question: str) -> bool:
         """Approve only clearly public text and reject uncertain classifications."""
@@ -350,7 +415,8 @@ class OpenAICompatibleClient:
         return parsed
 
     async def _chat(
-        self, payload: dict[str, Any], *, routed_public: bool = False, purpose: str = "general"
+        self, payload: dict[str, Any], *, routed_public: bool = False,
+        purpose: str = "general", stream_tokens: bool = True,
     ) -> dict[str, Any]:
         """统一处理超时、有限重试和错误分类；只返回模型响应的 JSON 原文。"""
         enabled = self.settings.public_chat_enabled and not self.local if routed_public else (
@@ -389,6 +455,14 @@ class OpenAICompatibleClient:
         if not self.local and not routed_public and approved_payloads is not None:
             if remote_payload_sha256(payload) not in approved_payloads:
                 raise LLMError("本次内容未获准外发", "unapproved_payload", False)
+        emit = stream_emitter.get()
+        use_stream = (
+            emit is not None
+            and purpose in {"general", "knowledge"}
+            and (self.local or routed_public or approved_payloads is None)
+        )
+        if use_stream:
+            payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
         # 网络请求只放在适配器中，上层 Agent 不需要关心具体接口格式。
         # 本地模型请求不得继承系统代理，避免回环请求被转给代理程序。
         settings = self.settings
@@ -397,6 +471,8 @@ class OpenAICompatibleClient:
         budget = ModelBudget(settings.model_turn_token_budget, settings.input_timeout_seconds)
         input_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         fields = {"provider": provider, "model": model, "purpose": purpose}
+        if emit is not None and purpose in {"general", "knowledge", "quiz"}:
+            emit("stage", {"stage": "generating", "model": model, "local": self.local})
         if input_bytes > settings.model_input_max_bytes:
             trace_event("model_blocked", **fields, error_kind="input_limit")
             raise LLMError("问题和上下文超过单次模型输入上限", "input_limit", False)
@@ -424,11 +500,33 @@ class OpenAICompatibleClient:
                 result = "neutral"
                 category = "cancelled"
                 retry_after = 0.0
+                delivered = False
+
+                def publish(delta: str) -> None:
+                    nonlocal delivered
+                    if emit is not None and stream_tokens and purpose in {"general", "knowledge"}:
+                        emit("token", {"delta": delta})
+                        delivered = True
+
                 try:
-                    async with asyncio.timeout(min(timeout, budget.seconds_left())):
-                        response = await client.post(url, json=payload, headers=headers)
-                    response.raise_for_status()
-                    data = response.json()
+                    with start_span("gen_ai.chat", **{
+                        "gen_ai.operation.name": "chat", "gen_ai.provider.name": provider,
+                        "gen_ai.request.model": model, "smartpv.llm.purpose": purpose,
+                    }) as span:
+                        async with asyncio.timeout(min(timeout, budget.seconds_left())):
+                            if use_stream:
+                                data = await _read_completion_stream(
+                                    client, url, payload, headers, publish,
+                                )
+                            else:
+                                response = await client.post(url, json=payload, headers=headers)
+                                response.raise_for_status()
+                                data = response.json()
+                        if span is not None:
+                            usage = usage_counts(data)
+                            for name, count in zip(("input", "output"), usage, strict=True):
+                                if count is not None:
+                                    span.set_attribute(f"gen_ai.usage.{name}_tokens", count)
                 except httpx.HTTPStatusError as exc:
                     status_code = exc.response.status_code
                     category = "authentication" if status_code in {401, 403} else "request"
@@ -466,7 +564,7 @@ class OpenAICompatibleClient:
                         prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
                         estimated_input_tokens=input_bytes, reserved_tokens=reservation,
                     )
-                if attempt == attempts - 1:
+                if delivered or attempt == attempts - 1:
                     raise LLMError("模型服务暂时不可用", category, True)
                 delay = max(retry_after, 2**attempt + random.uniform(0, 0.25))
                 if delay >= budget.seconds_left():

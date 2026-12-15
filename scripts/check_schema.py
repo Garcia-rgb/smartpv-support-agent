@@ -1,69 +1,63 @@
-"""对比「代码里的表定义」与「数据库里实际的表结构」。
+"""Read-only database schema consistency and Alembic version check."""
 
-为什么需要它：`create_all` 只会补建缺失的表，**不会修改已存在表的列名**。
-把某个列改名（例如 `tickets.order_id` → `tickets.device_sn`）之后，SQLite 那边
-重建过库就没事，而 PostgreSQL 走的是命名卷 `postgres_data`，表结构会一直停在
-旧版本，直到某次写入才炸出一个 500。这个脚本把那种漂移提前暴露出来。
+from __future__ import annotations
 
-用法：
-
-    python scripts/check_schema.py                  # 检查当前 DATABASE_URL
-    docker compose exec -T api python - < scripts/check_schema.py
-
-有漂移时退出码为 1，可以直接串进 CI 或部署前检查。
-"""
-
+import argparse
 import asyncio
+import json
+import os
 import sys
+from pathlib import Path
 
-sys.stdout.reconfigure(encoding="utf-8")
+ROOT = Path(__file__).resolve().parents[1]
+for extra in (ROOT / "src", ROOT / ".localdeps"):
+    if str(extra) not in sys.path:
+        sys.path.insert(0, str(extra))
 
-from sqlalchemy import inspect  # noqa: E402
+from support_agent.desktop_runtime import prefer_python_sqlalchemy  # noqa: E402
 
-from support_agent import models  # noqa: E402,F401  导入才会把表登记进 metadata
-from support_agent.db import Base, engine  # noqa: E402
+prefer_python_sqlalchemy()
+
+from support_agent.config import get_settings  # noqa: E402
+from support_agent.migrations_support import inspect_schema  # noqa: E402
 
 
-async def main() -> int:
-    async with engine.connect() as conn:
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
-        def check(sync_conn):
-            insp = inspect(sync_conn)
-            db_tables = set(insp.get_table_names())
-            declared = {t.name for t in Base.metadata.sorted_tables}
-            problems: list[str] = []
 
-            for table in Base.metadata.sorted_tables:
-                if table.name not in db_tables:
-                    problems.append(f"[缺表  ] {table.name}")
-                    continue
-                db_cols = {c["name"] for c in insp.get_columns(table.name)}
-                md_cols = {c.name for c in table.columns}
-                missing = sorted(md_cols - db_cols)
-                extra = sorted(db_cols - md_cols)
-                if missing or extra:
-                    problems.append(f"[列漂移] {table.name}: 库里缺 {missing}｜库里多 {extra}")
-                    for col in missing:
-                        for cand in extra:
-                            problems.append(
-                                f"         可能的重命名（确认后再执行）："
-                                f"ALTER TABLE {table.name} RENAME COLUMN {cand} TO {col};"
-                            )
+def main(argv: list[str] | None = None) -> int:
+    _configure_stdio_utf8()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--database-url", help="目标数据库连接 URL")
+    parser.add_argument("--json", action="store_true", help="以 JSON 格式输出结构核对明细")
+    args = parser.parse_args(argv)
 
-            extra_tables = sorted(db_tables - declared)
-            if extra_tables:
-                problems.append(f"[多余表] {extra_tables}（代码里已无对应模型）")
-
-            print(f"声明表 {len(declared)} 张，库内表 {len(db_tables)} 张")
-            if problems:
-                print("\n".join(problems))
-                print(f"\n发现 {len(problems)} 个问题：列名变更不会由 create_all 自动应用。")
-                return 1
-            print("表结构一致，无漂移。")
-            return 0
-
-        return await conn.run_sync(check)
+    url = (args.database_url or os.environ.get("DATABASE_URL") or "").strip()
+    if not url:
+        url = get_settings().database_url
+    result = asyncio.run(inspect_schema(url))
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        status = "OK" if result.ok else "MISMATCH"
+        print(
+            f"[{status}] dialect={result.dialect} tables={result.table_count} "
+            f"rev={result.current_revision} head={result.head_revision}"
+        )
+        for item in result.missing_tables:
+            print(f"MISSING TABLE: {item}")
+        for item in result.extra_tables:
+            print(f"EXTRA TABLE: {item}")
+        for item in result.diffs:
+            print(f"DIFF: {item}")
+    return 0 if result.ok else 1
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    raise SystemExit(main())

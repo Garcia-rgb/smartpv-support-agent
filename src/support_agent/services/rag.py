@@ -1,7 +1,9 @@
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from time import perf_counter
 from typing import Literal
 
 from sqlalchemy import select
@@ -9,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import Settings, get_settings
 from ..models import DocumentChunk, SourceDocument, UserAccount
+from ..observability import trace_event
 from ..schemas import Citation, VersionConflict
 from .cache import RetrievalCache, get_retrieval_cache, load_hits_by_id
 from .documents import PageText, checksum, chunk_pages, extract_pages
@@ -28,6 +31,12 @@ from .retrieval_quality import fallback_query, identity_adjustment
 from .semantic import EmbeddingBackend, get_embedding_backend
 
 logger = logging.getLogger("support_agent")
+
+@lru_cache(maxsize=4096)
+def _chunk_term_counters(content: str) -> tuple[Counter[str], Counter[str]]:
+    """纯内容切词缓存（只读使用，不改变任何权限、文档更新或排序语义）。"""
+    return Counter(tokenize(content)), Counter(bigram_terms(content))
+
 
 QUERY_FILLERS = ("请问", "是什么", "是啥", "如何处理", "怎么处理", "怎么办", "怎么解决")
 
@@ -246,8 +255,7 @@ class RAGService:
                 continue
             if not include_restricted and metadata.get("restricted") is True:
                 continue
-            chunk_units = Counter(tokenize(chunk.content))
-            chunk_phrases = Counter(bigram_terms(chunk.content))
+            chunk_units, chunk_phrases = _chunk_term_counters(chunk.content)
             entries.append((chunk, document, chunk_units, chunk_phrases))
             # 用 set 计文档频率：一个词在一段里出现几次，只说明这段啰嗦，
             # 不代表它更能区分话题。
@@ -442,6 +450,7 @@ class RAGService:
         """
         # 先把虚词和口语词剥掉，再算三路信号。不剥的话分母会把「啥」「是」
         # 这些没信息量的字也算进去，真正的问题词反被摊薄。
+        total_started = perf_counter()
         top_k = self.settings.retrieval_top_k if top_k is None else top_k
         min_score = self.settings.retrieval_min_score if min_score is None else min_score
         key_query, query_units, query_phrases = self.query_terms(query)
@@ -464,16 +473,32 @@ class RAGService:
         )
         cached = await self.cache.get(cache_parts)
         if cached is not None:
-            return await self._hits_from_cache(cached, corpus_id, include_restricted, visibility)
+            hits = await self._hits_from_cache(cached, corpus_id, include_restricted, visibility)
+            trace_event(
+                "rag_search_profile",
+                cache_hit=True,
+                db_queries=1 if cached else 0,
+                index_ms=0.0,
+                embed_ms=0.0,
+                score_ms=0.0,
+                total_ms=round((perf_counter() - total_started) * 1000, 2),
+                chunk_count=0,
+                candidate_count=len(hits),
+            )
+            return hits
 
         facets = query_facets(key_query)
+        index_started = perf_counter()
         index = await self.corpus_index(
             corpus_id=corpus_id, include_restricted=include_restricted, visibility=visibility
         )
+        index_ms = (perf_counter() - index_started) * 1000
         key_query, query_units, query_phrases = self.query_terms(
             fallback_query(query, index.unit_df)
         )
+        embed_started = perf_counter()
         query_embedding = (await self.backend.embed_async([key_query]))[0]
+        embed_ms = (perf_counter() - embed_started) * 1000
 
         # 库外判据（见 CORPUS_MISSING_CEILING 与 has_unknown_foreign_token）：
         # 问题用的词基本不在语料里时直接返回空结果，上游会把它当成
@@ -489,8 +514,20 @@ class RAGService:
             # 空结果也值得缓存：跑题问题会被反复问到，而每次判定都要读一遍
             # 全语料并切词统计词频，这一步比算分本身还贵。
             await self.cache.put(cache_parts, [])
+            trace_event(
+                "rag_search_profile",
+                cache_hit=False,
+                db_queries=1,
+                index_ms=round(index_ms, 2),
+                embed_ms=round(embed_ms, 2),
+                score_ms=0.0,
+                total_ms=round((perf_counter() - total_started) * 1000, 2),
+                chunk_count=index.total_chunks,
+                candidate_count=0,
+            )
             return []
 
+        score_started = perf_counter()
         total_chunks = index.total_chunks
         unit_weights = {
             term: idf_weight(index.unit_df.get(term, 0), total_chunks) for term in query_units
@@ -506,44 +543,47 @@ class RAGService:
         #   向量相似度 —— 语义模型下管「换种说法也能答上」，哈希向量下只兜字符级相似。
         hits: list[SearchHit] = []
         mismatched = 0
+        query_dim = len(query_embedding)
+        floor = (
+            self.settings.retrieval_hash_trust_floor
+            if self.backend.name == "hash"
+            else self.backend.semantic_trust_floor
+        )
+        lex_w = self.settings.retrieval_lexical_weight
+        phr_w = self.settings.retrieval_phrase_weight
+        sem_w = self.settings.retrieval_semantic_weight
+        sharpness = self.settings.retrieval_coverage_sharpness
+        meta_bonus = self.settings.retrieval_metadata_match_bonus
+        meta_penalty = self.settings.retrieval_metadata_conflict_penalty
+        id_min = self.settings.retrieval_identity_min_score
         for chunk, document, chunk_units, chunk_phrases in index.entries:
             lexical = weighted_coverage(query_units, chunk_units, unit_weights)
             phrase = weighted_coverage(query_phrases, chunk_phrases, phrase_weights)
-            stored = list(chunk.embedding or [])
+            stored = chunk.embedding or ()
             # 库里的向量必须和当前查询向量同源同长。换过 embedding 后端或维度时，
             # 旧向量和新查询向量不在一个空间，算出来的相似度没有意义——余弦相似度
             # 在长度不等时会按短的截断，静默给出一个看着正常的假分数。所以宁可
             # 这一路信号记 0，也不要拿假分数参与排序。
-            if len(stored) != len(query_embedding):
+            if len(stored) != query_dim:
                 mismatched += 1
                 semantic = 0.0
             else:
                 semantic = max(cosine_similarity(query_embedding, stored), 0.0)
             # 哈希向量在覆盖率低时多半是常用字碰撞出来的，此时把语义分压下去；
             # 真语义模型没有这个毛病，折扣取 1（见 semantic.EmbeddingBackend）。
-            floor = (
-                self.settings.retrieval_hash_trust_floor
-                if self.backend.name == "hash"
-                else self.backend.semantic_trust_floor
-            )
             semantic *= floor + (1 - floor) * lexical
-            score = (
-                self.settings.retrieval_lexical_weight
-                * lexical**self.settings.retrieval_coverage_sharpness
-                + self.settings.retrieval_phrase_weight
-                * phrase**self.settings.retrieval_coverage_sharpness
-                + self.settings.retrieval_semantic_weight * semantic
-            )
+            score = lex_w * lexical**sharpness + phr_w * phrase**sharpness + sem_w * semantic
             signals = metadata_signals(facets, chunk.chunk_metadata or {})
             if signals.matched:
-                score += self.settings.retrieval_metadata_match_bonus * len(signals.matched)
+                score += meta_bonus * len(signals.matched)
             if signals.conflicted:
-                score -= self.settings.retrieval_metadata_conflict_penalty * len(signals.conflicted)
-            if score > self.settings.retrieval_identity_min_score:
+                score -= meta_penalty * len(signals.conflicted)
+            if score > id_min:
                 score += identity_adjustment(query, chunk.content, self.settings)
             if score > 0 and score >= min_score:
                 hits.append(SearchHit(chunk, document, score))
         ranked = sorted(hits, key=lambda hit: hit.score, reverse=True)[:top_k]
+        score_ms = (perf_counter() - score_started) * 1000
         if mismatched:
             # 不抛异常：语料里混着旧向量时，检索还能靠词面两路给出结果，
             # 但必须留下痕迹，否则「语义分一直是 0」会被当成模型效果差。
@@ -556,8 +596,30 @@ class RAGService:
             )
             # 这一次的排序结果是带病的（部分片段的语义信号被丢弃），不写缓存：
             # 写进去之后警告只会出现第一次，后面全吃缓存，问题反而被盖住。
+            trace_event(
+                "rag_search_profile",
+                cache_hit=False,
+                db_queries=1,
+                index_ms=round(index_ms, 2),
+                embed_ms=round(embed_ms, 2),
+                score_ms=round(score_ms, 2),
+                total_ms=round((perf_counter() - total_started) * 1000, 2),
+                chunk_count=total_chunks,
+                candidate_count=len(hits),
+            )
             return ranked
         await self.cache.put(cache_parts, [(hit.chunk.id, hit.score) for hit in ranked])
+        trace_event(
+            "rag_search_profile",
+            cache_hit=False,
+            db_queries=1,
+            index_ms=round(index_ms, 2),
+            embed_ms=round(embed_ms, 2),
+            score_ms=round(score_ms, 2),
+            total_ms=round((perf_counter() - total_started) * 1000, 2),
+            chunk_count=total_chunks,
+            candidate_count=len(hits),
+        )
         return ranked
 
     async def _hits_from_cache(

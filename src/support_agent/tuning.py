@@ -5,6 +5,7 @@ import json
 import math
 import tomllib
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -32,6 +33,12 @@ class TuningParameters(BaseModel):
     retrieval_min_score: float = Field(ge=0)
     retrieval_candidate_min: int = Field(gt=0)
     retrieval_candidate_multiplier: int = Field(gt=0)
+    reranker_backend: Literal["none", "onnx"]
+    reranker_candidate_k: int = Field(gt=0, le=64)
+    reranker_weight: float = Field(ge=0, le=1)
+    agentic_rag_enabled: bool
+    agentic_rewrite_trigger_score: float = Field(ge=0, le=1)
+    agentic_max_rewrites: Literal[0, 1]
     retrieval_lexical_weight: float = Field(ge=0, le=1)
     retrieval_phrase_weight: float = Field(ge=0, le=1)
     retrieval_semantic_weight: float = Field(ge=0, le=1)

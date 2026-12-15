@@ -17,6 +17,12 @@ class BusinessSkill:
     version: str = "1.0.0"
 
 
+@dataclass(frozen=True)
+class SkillDecision:
+    skill: BusinessSkill
+    reason: str
+
+
 SKILLS = {
     "point_table": BusinessSkill("point_table", "点表制作"),
     "site_troubleshooting": BusinessSkill("site_troubleshooting", "现场排查"),
@@ -58,21 +64,22 @@ _OAM_TROUBLESHOOT_RE = re.compile(
 )
 
 
-def select_skill(text: str) -> BusinessSkill | None:
+def decide_skill(text: str) -> SkillDecision | None:
+    """统一的业务技能判定，返回命中技能及原因，不从回答文案推断。"""
     explicit_build = _OAM_BUILD_ACTION_RE.search(text)
     looks_like_oam = _OAM_EXPLICIT.search(text) or (
         _OAM_PRODUCT.search(text) and _OAM_INTENT.search(text)
     )
-    if (explicit_build and looks_like_oam) or (
-        looks_like_oam and not _OAM_TROUBLESHOOT_RE.search(text)
-    ):
-        return SKILLS["oam_pack"]
+    if explicit_build and looks_like_oam:
+        return SkillDecision(SKILLS["oam_pack"], "explicit_oam_build")
+    if looks_like_oam and not _OAM_TROUBLESHOOT_RE.search(text):
+        return SkillDecision(SKILLS["oam_pack"], "oam_consult")
     if (
         "点表" in text
         and re.search(r"制作|生成|导出|做.{0,4}点表|上传.*协议", text)
         and not re.search(r"有没有|工具软件|有哪些软件|用什么文件|分别用什么", text)
     ):
-        return SKILLS["point_table"]
+        return SkillDecision(SKILLS["point_table"], "point_table_workflow")
     if re.search(
         r"挂不上|挂载不上|不刷新|不更新|数据.{0,5}不对|无直流|没数据|无数据|"
         r"通信中断|通讯中断|离线|断联|告警|故障|异常|已检查|检查了|已反馈|"
@@ -81,8 +88,13 @@ def select_skill(text: str) -> BusinessSkill | None:
         text,
         re.IGNORECASE,
     ):
-        return SKILLS["site_troubleshooting"]
+        return SkillDecision(SKILLS["site_troubleshooting"], "site_troubleshooting")
     return None
+
+
+def select_skill(text: str) -> BusinessSkill | None:
+    decision = decide_skill(text)
+    return decision.skill if decision is not None else None
 
 
 def starts_issue(text: str, history: list[dict[str, str]]) -> bool:

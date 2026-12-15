@@ -5,7 +5,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 
 from .services.security import looks_like_prompt_injection
-from .services.tools import find_device_sn
+from .services.tools import find_device_sn, is_ticket_creation_request
 
 Route = Literal["blocked", "calculator", "device", "ticket", "knowledge"]
 
@@ -29,7 +29,7 @@ def classify(state: AgentState) -> AgentState:
         route: Route = "blocked"
     elif re.match(r"^(计算|calc[:：]?)", lowered):
         route = "calculator"
-    elif any(word in message for word in ("工单", "投诉", "转人工")):
+    elif is_ticket_creation_request(message):
         route = "ticket"
     elif find_device_sn(message):
         route = "device"

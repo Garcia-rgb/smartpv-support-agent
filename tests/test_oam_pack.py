@@ -821,7 +821,8 @@ async def test_oam_privacy_routing_never_calls_remote_across_qwen_states(
     assert pub.json()["chat"]["answer_source"] == "general_remote"
 
 
-async def test_oam_skill_consultation_point_zip_and_false_trigger_guard(client, db_session):
+@pytest.mark.parametrize("stream", [False, True])
+async def test_oam_skill_consultation_point_zip_and_false_trigger_guard(client, db_session, stream):
     assert "四种交付模式" in instructions("oam_pack")
     assert select_skill("帮我制作北向点表").identifier == "point_table"
     assert select_skill("数采E告警通信中断怎么排查").identifier == "site_troubleshooting"
@@ -873,7 +874,7 @@ async def test_oam_skill_consultation_point_zip_and_false_trigger_guard(client, 
         ]
     )
     zip_res = await client.post(
-        "/input",
+        "/input/stream" if stream else "/input",
         data={"message": "无底包，请按附件导出数采E点表 ZIP"},
         files=[
             ("files", ("SUN2000_5.0.xlsx", _huawei_model_xlsx(), "application/octet-stream")),
@@ -885,7 +886,13 @@ async def test_oam_skill_consultation_point_zip_and_false_trigger_guard(client, 
         ],
     )
     assert zip_res.status_code == 200
-    z_chat = zip_res.json()["chat"]
+    if stream:
+        assert 'event: stage\ndata: {"stage": "skill", "name": "oam_pack"}' in zip_res.text
+        terminal = zip_res.text.strip().split("\n\n")[-1]
+        assert terminal.startswith("event: done\ndata: ")
+        z_chat = json.loads(terminal.split("\ndata: ", 1)[1])["chat"]
+    else:
+        z_chat = zip_res.json()["chat"]
     assert z_chat["skill_id"] == "oam_pack"
     pkg = z_chat["package"]
     assert pkg is not None

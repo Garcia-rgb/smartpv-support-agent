@@ -2,6 +2,64 @@
 
 ## [Unreleased]
 
+### 2026-12-15 · 第二梯队 B1-PG01（真实隔离 PostgreSQL 16 + pgvector 空库迁移与试点启动验证）
+- **一次性容器集成测试**：新增 `tests/test_pg_b1_pg01.py`，使用 `pgvector/pgvector:pg16`（`sha256:ccc6e83d...`、`PostgreSQL 16.15`、`vector 0.8.6`）一次性随机凭据容器，不继承 `.env`/`DATABASE_URL`/`TEST_POSTGRES_URL` 且不挂载卷与 `init.sql`。
+- **实测验证范围**：在隔离空库下验证未迁移拒绝 `pilot` 启动（零业务表）、`scripts/migrate.py` 建齐 18 张表与 `vector(384)` / 15 个外键（含 2 处 `ON DELETE CASCADE`）/ 唯一约束 / 18 个 `ix_*` 索引 / `TIMESTAMPTZ`、`scripts/check_schema.py --json` 返回 `ok=true`、`pilot` 启动读写合成会话、重复升级幂等、`alembic_version` 篡改阻断 `pilot`/`production` 启动、最小运行角色权限边界（禁止 DDL）、输出不含连接串/密码及容器零残留。
+- **回归结果**：Ruff 退出码 `0`；PG01 + 迁移专项 `10 passed, 1 skipped`；全量隔离 pytest `467 passed, 2 skipped`；详见 [B1-PG01 交付报告](docs/tier2_p0b_pg01_report.md)。
+
+### 2026-12-15 · 第二梯队 P0-B1（Alembic 迁移基线与 T11 数值精确评分修复）
+- **[Codex 独立验收](docs/tier2_p0b_b1_review_codex.md)未通过**。464 通过、2 跳过，覆盖率 83.11%。另复现 WAL 备份漏行、无备份纳管、额外唯一索引和默认值漏检、异常单位后缀误判。下列为交付记录，恢复保证仅在已测场景成立。暂停 B2。用户随后决定全环境统一 PostgreSQL，取消 SQLite 返修，下一步为 [B1-PG01](docs/tier2_p0b_pg01.md)。尚未切换数据库。
+- **T11 结构化数值与单位评分修复**：`src/support_agent/services/task_evaluation.py`（`p0a-task-1.3`）与 `tests/fixtures/tier2_task_eval.json` 为 `T11` 计算步骤新增 `expected_calculation`（`tool="calculator"`、`Decimal` 数值、`unit="kVA"`、`tolerance="0"`），强制从明确计算结果片段提取完整数值与单位后比对并绑定到对应 `calculator` 步骤；`tests/test_task_evaluation.py` 补齐 8/80/9 台、错误单位与缺失计算步骤的门禁反例。
+- **Alembic 基线与 0001 初始迁移冻结**：在 `pyproject.toml` 引入 `alembic>=1.14,<2`，新增 `alembic.ini`、`migrations/env.py`、`migrations/script.py.mako` 与冻结自 `src/support_agent/models.py` 全部 18 张表的 `migrations/versions/0001_initial_schema.py`（PostgreSQL 启用 `pgvector` 与 `Vector(dim)`，SQLite 使用 `JSON`）。
+- **结构一致性校验、旧库安全升级与启动解耦**：新增 `src/support_agent/migrations_support.py`、`scripts/migrate.py` 与 `scripts/check_schema.py`；修改 `src/support_agent/config.py`（新增 `auto_create_schema`）与 `src/support_agent/main.py`，在 `production`/`pilot` 或 `auto_create_schema=False` 启动时只校验迁移版本与结构一致性而不自动建表；在 `tests/test_migrations.py` 完成临时 SQLite 空库升级、重复升级、离线 PG/SQLite SQL 生成、旧库匹配纳管与二进制保真、漂移拒绝 stamp、备份失败自动恢复与 CLI 正反例验证（`TEST_POSTGRES_URL` 未配置时显式跳过真实 PostgreSQL 测试）。
+
+### 2026-12-15 · P0-A 第二次返修复验（可进入 P0-B 开发）
+
+- 跨场景错配在输入与执行两层均被拒绝。Python 456 通过、1 跳过，前端 8/8。当前任务子集 4/4，全量 4/12。T11 仍会将 13200 kVA 误判为匹配 1320 kVA，列入 B1 交付前回归。详见[复验及交接](docs/tier2_p0a_final_review_codex.md)。
+
+### 2026-12-15 · 第二梯队 P0-A 断言适用性补充返修
+- **场景契约与运行期证据校验**：`src/support_agent/services/task_evaluation.py`（`p0a-task-1.2`）按场景声明 `SCENARIO_CONTRACTS`（动作白名单/顺序、专属 `expected_outcome` 键、适用 `key_assertions` 及工具/计算前置条件），在 `validate_task_suite` 与 `_run_implemented_task` 双重拦截跨场景错配断言与动作；消除 `revoke_ok`、`all_tools_ok` 与 `calculation_accurate` 的空集合/默认真值，要求真实授权撤权观测、真实工具成功调用及 `calculator` 执行结果证据。
+- **正反例回归**：`tests/test_task_evaluation.py` 新增 T12 混入撤权/工具/计算断言与非法 `revoke_and_chat` 动作的 Schema、运行期及 CLI 非零退出反例测试，同时保持 `T10` 为 `not_implemented`（已实现 4/4，全量 4/12）。
+
+### 2026-12-15 · P0-A 返修复验（部分通过）
+
+- Python 455 通过、1 跳过，前端 8/8。T10 完整纠错改列未实现，已实现任务 4/4，全量 4/12。跨场景动作与断言仍可能误判通过，见[返修复验](docs/tier2_p0a_fix_review_codex.md)。
+
+### 2026-12-15 · 第二梯队 P0-A 验收返修（评测隔离、严格校验与真实通过率校准）
+- **请求级工具审计与历史失败处理**：`src/support_agent/services/agent.py` 在 `agent_loop_tool_calls` 审计记录中写入 `message_id`；`src/support_agent/services/benchmark.py`（`p0a-1.1`）在 `application_e2e` 按请求增量审计与 `message_id` 隔离提取本轮工具，区分 `actual_tools` 与 `succeeded_tools`（失败工具不再算成功），历史回放失败立即返回 `status="error"` 与 `history_error_step`，区分 `policy_failed` 与 `knowledge_no_citation` 原因码并提供 `counts`（分母）与 `passed_counts`（分子）。
+- **合成基准补齐技能/工具分母与报告脱敏**：`tests/fixtures/tier1_synthetic_benchmark.json` 新增 `synthetic_troubleshooting` 排障样例及 `expected_tool` 预期，使合成门禁具备非零 `skill_ok` 与 `tool_ok` 分母；`scripts/run_acceptance.py` 裁剪共享报告 `tuning` 中的 `base_file` / `config_file` / `experiment_file` 宿主路径，并在隔离模式显式清空继承的远程/本地模型、Redis 与 OTLP 配置。
+- **任务级评测严格化与真实口径校准**：`src/support_agent/services/task_evaluation.py`（`p0a-task-1.1`）升级为准备+执行全周期 `httpx.AsyncClient.send` / `httpx.Client.send` 拦截、固定库名 `task_eval.db`、逐步骤 `forbidden` 检查、`validate_task_suite` 拒绝未知 `expected_outcome`/`key_assertions`、强制校验顶层输出 `privacy_scope` 与全部 `key_assertions` 及 `T11` 分步结果；同时基于实证消融将依赖否定纠错过滤的 `T10` 诚实标为 `not_implemented`（当前真实任务口径为已实现 `4/4`、全量 `4/12`）。
+
+### 2026-12-14 · P0-A 独立验收（部分通过）
+
+- Python 450 项通过、1 项跳过，前端 8/8。现有规则下已实现子集 5/5，全量 5/12。额外反例发现历史工具串轮、首轮禁项漏检、未执行的断言仍能通过。待修复后再评估 P0-B，详见[独立验收及返修清单](docs/tier2_p0a_review_codex.md)。
+
+### 2026-12-14 · 第二梯队 P0-A（三模式评测、12 项任务门禁与版本边界盘点）
+- **评测三模式与脱敏报告**：在 `src/support_agent/services/benchmark.py` 与 `scripts/run_acceptance.py` 中拆分 `retrieval_only`、`offline_agent` 与 `application_e2e` 三种评测模式（阻止 `--mode application_e2e --live-library` 混用），输出版本元数据 `EVALUATOR_VERSION = "p0a-1.0"`、原始计数分母/分子 `counts` 及零分母 `None` 表示，并去除共享报告中的原始问题、文件名与工具参数等明细。
+- **12 项多步任务级评测与 CLI 门禁**：新增 `tests/fixtures/tier2_task_eval.json`（`T01`–`T12`，已实现 5 项、显式标记 `not_implemented` 7 项）及 `src/support_agent/services/task_evaluation.py`，在 `scripts/run_acceptance.py` 新增 `--task-eval`、`--min-task-success-rate` 与 `--implemented-only-gate`，运行期拦截外网 HTTP 请求并分别统计全量与已实现子集成功率。
+- **历史差异归因与 Windows UTF-8 一致性**：在 `docs/tier1_validation.md`、`docs/tier2_evaluation.md` 与 `docs/tier2_p0a_report.md` 中严格保留原 11 道差异题“待获准真实库核验”状态；在 `scripts/run_acceptance.py` 与 `tests/test_optimization_benchmark_gate.py` 固定 UTF-8 标准流/子进程配置，消除 Windows 下 `PytestUnhandledThreadExceptionWarning`。
+- **版本边界与未提交盘点**：盘点 `snapshot/gemini-2026-12-11`（`HEAD aaa4ea8`）以来全部未提交变更，并在 `docs/tier2_p0a_report.md` 给出按功能分类的 Git 候选提交分组及敏感/本地文件排除清单（未执行提交与推送）。
+
+### 2026-12-14 · 现有系统优化验收通过
+
+- 主入口与 LangGraph 统一工单意图判断，修正前端测试替身，合成检索基准新增主题 ID 评分并保留文件名对照。
+- Python 446 通过、1 跳过，前端 8/8。统一 Windows 编码后严格复跑 12/12。合成 6 题各重复 5 次，主题评分 30/30，旧规则 20/30。仅表示评分口径变化。详见[最终复验及 P0-A 建议](docs/optimization_final_review_codex.md)。
+
+### 2026-12-14 · 第一轮优化返修复验（部分通过）
+
+- 未注册操作不再签发工单确认。修复旧点表方向兼容，新增技能与工具阈值及安全用例错配检查，补充管理接口撤权和停用回归。
+- Python 444 项通过、1 项跳过，前端 7/8 通过。规则模型仍误拦工单背景排障，前端模拟元素和合成检索 Q5 评分待修正。此前性能数字仅作历史记录。详见[返修复验](docs/optimization_fix_review_codex.md)。
+
+### 2026-12-14 · 第一轮系统优化（部分通过，待返修）
+
+- **技能路由与评测**　让排障技能判定结果随请求传递，移除根据回答文案反推技能的逻辑。保留原有 `route_ok`，分开记录回答来源、技能和工具匹配情况。合成案例已验证入口差异得到改善，原 68 题中的 5 道排障题尚未复测。
+- **点表制作**　通过 `next_action` 和 `action_params.direction` 传递南北向选择，支持普通响应、流式终态及会话回放。方向未指定或有冲突时由用户选择。
+- **工单下线**　调整本地模型的工单创建分支，引导用户前往企业 App，保留旧接口的 HTTP 410 响应和历史记录。
+- **检索性能**　复用文档片段的分词与词频统计，增加检索耗时记录。在 82 份合成文档、246 个片段的对照中，检索结果缓存未命中时 P95 从 139.57 ms 降至 70.68 ms，命中时从 6.43 ms 升至 7.48 ms。Recall@3 和 Top-1 均保持 66.67%。本轮未复测真实知识库。
+- **独立验收**　Python 全量测试 436 项通过、1 项跳过，前端 6/8 通过。待修复旧消息方向兼容、前端表单测试、工单关键词误拦截及其他操作误签为工单的问题，并补齐技能与工具的强制验收和缓存失效验证。详见[优化报告](docs/optimization_report.md)和[独立验收清单](docs/optimization_review_codex.md)。
+
+### 此前未发布的改动
+
 - **`oam_pack` 业务 Skill 化、正式包门槛与隐私旁路修复**：将数采 E 改包注册为受控业务 Skill（[business_skills/oam_pack](src/support_agent/business_skills/oam_pack/SKILL.md)）；去除 OAM 改包路径上的远程 DeepSeek 旁路，仅在本地就绪且目标底包归属确认、核心控点零缺项时允许导出「OAM 正式还原包」，存在非控制类缺项须经确认后输出带标记的「OAM 联调包」，无底包或纯点位移植导出「点表 ZIP」（[oam_pack.py](src/support_agent/services/oam_pack.py)、[main.py](src/support_agent/main.py)、[static/index.html](static/index.html)）。
 - **DeepSeek 思考模式与路由/工具链全面修复（经 68 题真实 E2E 实测）**：
   - 在 [llm.py](src/support_agent/services/llm.py) 为非 `reasoner` 的 DeepSeek `knowledge`/`general`/`quiz` 请求补全 `thinking={"type": "disabled"}`，消除 512 token 耗尽于思考链导致的空串回退与正文截断；

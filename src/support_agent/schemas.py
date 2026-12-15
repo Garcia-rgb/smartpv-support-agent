@@ -122,7 +122,7 @@ class QuizResponse(BaseModel):
 
 
 class PendingAction(BaseModel):
-    action: Literal["create_ticket"]
+    action: str = Field(min_length=1, max_length=64)
     confirmation_token: str
     summary: str
 
@@ -178,8 +178,13 @@ class GeneratedPackageView(BaseModel):
     label: str = ""
 
 
+class ActionParams(BaseModel):
+    direction: Literal["south", "north"] | None = None
+
+
 class ChatResponse(BaseModel):
     next_action: Literal["point_table", "modbus_parse", "register_decode"] | None = None
+    action_params: ActionParams | None = None
     skill_id: Literal["point_table", "site_troubleshooting", "oam_pack"] | None = None
     session_id: str
     message_id: str
@@ -222,6 +227,8 @@ class MessageView(BaseModel):
     created_at: UtcDatetime
     images: list[MessageImageView] = Field(default_factory=list)
     packages: list[GeneratedPackageView] = Field(default_factory=list)
+    next_action: Literal["point_table", "modbus_parse", "register_decode"] | None = None
+    action_params: ActionParams | None = None
 
 
 class SessionResponse(BaseModel):

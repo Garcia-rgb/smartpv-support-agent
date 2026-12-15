@@ -33,7 +33,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Protocol
 
-from ..observability import trace_event
+from ..observability import start_span, trace_event
 from .llm import AssistantTurn, LLMError
 from .modbus_tools import decode_registers, parse_modbus_frame
 from .tools import ToolError, query_device, safe_calculate
@@ -284,7 +284,12 @@ async def execute_tool_call(
     started = time.monotonic()
     tool = name if name in registry else "unknown"
     try:
-        result = await _execute_tool_call(name, raw_arguments, registry)
+        with start_span("smartpv.tool", **{"tool.name": tool}) as span:
+            result = await _execute_tool_call(name, raw_arguments, registry)
+            if span is not None:
+                span.set_attribute("tool.ok", result.ok)
+                if result.error_kind:
+                    span.set_attribute("tool.error_kind", result.error_kind)
     except asyncio.CancelledError:
         trace_event("tool_call", tool=tool, ok=False, error_kind="cancelled",
                     elapsed_ms=round((time.monotonic() - started) * 1000, 2))

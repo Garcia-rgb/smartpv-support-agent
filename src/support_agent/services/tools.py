@@ -122,31 +122,50 @@ def is_calculation_request(text: str) -> bool:
     return bool(_CALC_INTENT.search(text) or _PURE_EXPRESSION.fullmatch(stripped))
 
 
-# 写操作意图。这些诉求由 create_ticket 承接，同样不依赖知识库。
+# 工单创建已下线；保留关键词用于区分工单发起诉求与引用工单背景的排障/知识咨询。
 TICKET_KEYWORDS = ("工单", "报修", "派单", "转人工", "投诉")
+
+_TICKET_CONTEXT_REF_RE = re.compile(
+    r"工单(?:里|中|上|内|记录|提到|提及|显示|写了|取消|历史|编号|号)|"
+    r"(?:查看|核对|结合|参考|对照|上次|之前|原来|历史).{0,8}工单"
+)
+_TICKET_CREATE_VERB_RE = re.compile(
+    r"(?:帮我|给我|我要|需要|请|麻烦|想|准备)?(?:建|创建|新建|提交|发起|开个|开一张|申请|派).{0,6}"
+    r"(?:工单|报修|派单)|^(?:创建|建|开)?(?:工单|报修|派单)[！!。？?]?$"
+)
+_TICKET_ESCALATE_RE = re.compile(
+    r"转人工|转接人工|我要投诉|人工投诉|投诉|我要报修|申请报修|需要报修|帮我报修|我要派单|申请派单"
+)
+_NON_CREATE_QA_RE = re.compile(
+    r"如何排查|怎么排查|怎么查|怎么处理|怎么整理|取消后|怎么回事|是什么意思"
+)
+
+
+def is_ticket_creation_request(text: str) -> bool:
+    """区分「发起工单/投诉/转人工」与「在排查/知识问题中引用工单背景」。"""
+    stripped = text.strip()
+    if not any(keyword in stripped for keyword in TICKET_KEYWORDS):
+        return False
+    if _TICKET_CREATE_VERB_RE.search(stripped):
+        return not (_TICKET_CONTEXT_REF_RE.search(stripped) and _NON_CREATE_QA_RE.search(stripped))
+    if _TICKET_ESCALATE_RE.search(stripped):
+        return not (_NON_CREATE_QA_RE.search(stripped) and "我要" not in stripped)
+    if _TICKET_CONTEXT_REF_RE.search(stripped) or _NON_CREATE_QA_RE.search(stripped):
+        return False
+    return False
 
 
 def has_structured_anchor(text: str) -> bool:
     """这句话是否带结构化锚点，也就是能不能绕开知识库、单独由工具回答。
 
     目前只服务于一个用途：语料范围判据的豁免。判据问的是「这个问题属于这份资料吗」，
-    而带序列号、算式或工单诉求的问法根本不需要这份资料，拿同一把尺子量会量错。
-    实测两种情况会被误判成跑题：
-
-    - 「SN-2024-000123 这台设备现在什么状态」的词组缺失比例 0.62，
-      「SN-2024-000123」单独问更是 0.67，于是被判成跑题去追问用户，
-      `query_device` 永远调不到——而换个说法（「设备 SN-2024-000123 现在是什么状态」）
-      缺失比例就掉到 0.50 能过。拦下它的不是「话题不相关」，而是「措辞没对上语料」。
-    - 「帮我建个工单」缺失比例 0.67，等于写操作入口整个失效。
-
-    判定要宽进严出：锚点只证明「这个问题有工具可答」，不证明「答得出来」，
-    查不到的设备序列号仍会由工具自己报错。
+    而带序列号、算式或工单发起诉求的问法不依赖这份资料，拿同一把尺子量会量错。
     """
     if DEVICE_SN_PATTERN.search(text.upper()):
         return True
     if is_calculation_request(text):
         return True
-    return any(keyword in text for keyword in TICKET_KEYWORDS)
+    return is_ticket_creation_request(text)
 
 
 def query_device(sn: str) -> Device:

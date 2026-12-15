@@ -2,6 +2,8 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Callable
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
@@ -21,6 +23,49 @@ class RequestTrace:
 
 
 request_trace: ContextVar[RequestTrace | None] = ContextVar("smartpv_request_trace", default=None)
+stream_emitter: ContextVar[Callable[[str, dict], None] | None] = ContextVar(
+    "smartpv_stream", default=None,
+)
+
+_tracer = None
+
+
+def configure_tracing(endpoint: str | None, service_name: str):
+    global _tracer
+    if not endpoint:
+        return None
+    try:
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+    except ImportError:
+        logger.warning("OTLP configured without the optional observability dependencies")
+        return None
+    provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
+    exporter = OTLPSpanExporter(endpoint=endpoint.rstrip("/") + "/v1/traces", timeout=3)
+    provider.add_span_processor(BatchSpanProcessor(exporter))
+    _tracer = provider.get_tracer("support_agent")
+    return provider
+
+
+def stop_tracing(provider) -> None:
+    global _tracer
+    if provider is not None:
+        _tracer = None
+        provider.shutdown()
+
+
+@contextmanager
+def start_span(name: str, **attributes):
+    if _tracer is None:
+        yield None
+        return
+    safe = {key: value for key, value in attributes.items() if value is not None}
+    with _tracer.start_as_current_span(
+        name, attributes=safe, record_exception=False, set_status_on_exception=False,
+    ) as span:
+        yield span
 
 
 def trace_event(event: str, **fields) -> None:
@@ -28,6 +73,19 @@ def trace_event(event: str, **fields) -> None:
     logger.info(json.dumps({
         "event": event, "request_id": trace.request_id if trace else None, **fields,
     }, ensure_ascii=False))
+    emit = stream_emitter.get()
+    if emit is None:
+        return
+    if event == "privacy_decision":
+        emit("stage", {"stage": "privacy", "scope": fields.get("scope")})
+    elif event in {"knowledge_retrieval", "retrieval_rewrite"}:
+        emit("stage", {"stage": "retrieval", "hits": fields.get("hits"),
+                       "rewritten": event == "retrieval_rewrite"})
+    elif event == "business_skill_activated":
+        emit("stage", {"stage": "skill", "name": fields.get("skill")})
+    elif event in {"tool_call", "oam_pack_built"}:
+        emit("stage", {"stage": "tool", "name": fields.get("tool") or fields.get("skill"),
+                       "ok": fields.get("ok", True)})
 
 
 def configure_file_logging(folder: str) -> None:
@@ -50,7 +108,15 @@ async def request_observability(request: Request, call_next) -> Response:
     token = request_trace.set(RequestTrace(request_id, time.monotonic()))
     status_code = 500
     try:
-        response = await call_next(request)
+        with start_span("smartpv.http.request", **{
+            "http.request.method": request.method, "smartpv.request.id": request_id,
+        }) as span:
+            response = await call_next(request)
+            if span is not None:
+                span.set_attribute("http.response.status_code", response.status_code)
+                route = getattr(request.scope.get("route"), "path", None)
+                if route:
+                    span.set_attribute("http.route", route)
         status_code = response.status_code
         return response
     except Exception as exc:

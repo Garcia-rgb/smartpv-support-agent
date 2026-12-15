@@ -92,6 +92,11 @@ class RuleBasedLocalModel:
         route = state["route"]
         if route == "blocked":
             return AssistantTurn("该请求可能试图绕过系统规则，我不能执行。")
+        if route == "ticket":
+            return AssistantTurn(
+                "工单功能已取消，请使用现有企业App处理工单。"
+                "这里可以继续协助排查问题和整理服务记录。"
+            )
 
         name, arguments = self._plan(route, state, text)
         if name not in available:
@@ -107,11 +112,6 @@ class RuleBasedLocalModel:
             return "calculator", {"expression": state.get("expression") or text}
         if route == "device":
             return "query_device", {"sn": state.get("device_sn") or ""}
-        if route == "ticket":
-            arguments: dict[str, Any] = {"reason": text}
-            if state.get("device_sn"):
-                arguments["device_sn"] = state["device_sn"]
-            return "create_ticket", arguments
         return "search_knowledge_base", {"query": text}
 
     @staticmethod
@@ -141,8 +141,6 @@ class RuleBasedLocalModel:
                 f"{float(payload.get('rated_power_kw', 0)):.0f} kW，{grid}，"
                 f"固件版本 {payload.get('firmware')}。"
             )
-        if name == "create_ticket":
-            return "创建工单会产生写操作，请确认后再提交。"
         if name == "modbus_parse" and isinstance(payload, dict):
             return render_modbus(payload)
         if name == "register_decode" and isinstance(payload, dict):

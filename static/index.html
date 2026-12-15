@@ -242,6 +242,8 @@
   }
   .typing span:nth-child(2) { animation-delay: .18s; }
   .typing span:nth-child(3) { animation-delay: .36s; }
+  .stream-steps { color: #52677b; font-size: .82rem; margin-bottom: .35rem; }
+  details.stream-steps summary { cursor: pointer; }
   @keyframes b { 0%, 60%, 100% { opacity: .3; } 30% { opacity: 1; } }
   .err { color: var(--danger); font-size: 13px; }
   [hidden] { display: none !important; }
@@ -519,7 +521,45 @@ async function api(path, options) {
     const error = new Error(detail); error.status = res.status; throw error;
   }
   if (res.status === 204) return null;
+  if (options.onStream && res.headers.get('Content-Type')?.includes('text/event-stream')) {
+    return readInputStream(res, options.onStream);
+  }
   return res.json();
+}
+
+async function readInputStream(response, onEvent) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      let boundary;
+      while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        if (frame.startsWith(':')) continue;
+        const lines = frame.split('\n');
+        const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
+        const payload = JSON.parse(lines.filter(line => line.startsWith('data:'))
+          .map(line => line.slice(5).trimStart()).join('\n'));
+        if (event === 'done') return payload;
+        if (event === 'error') {
+          const error = new Error(typeof payload.detail === 'string' ? payload.detail : '处理失败');
+          error.status = payload.status;
+          error.streamError = true;
+          if (error.status === 401) showLogin();
+          throw error;
+        }
+        onEvent(event, payload);
+      }
+      if (done) throw new Error('连接中断，未收到最终结果');
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 function showLogin() {
@@ -806,16 +846,33 @@ function addBot(payload) {
     ? payload.packages
     : (payload.package ? [payload.package] : []);
   pkgs.forEach(function (pkg) { body.appendChild(packageBlock(pkg)); });
-  const nextAction = payload.next_action || ((payload.answer || '').startsWith('点表制作：') ? 'point_table' : null);
+  // 兼容层：仅用于历史库中缺少结构化 next_action / action_params 字段的旧消息按钮显示，绝不决定权限或正式交付。
+  function legacyPointTableDirection(item) {
+    const text = item.answer || '';
+    if (text.startsWith('点表制作：北向')) return 'north';
+    if (text.startsWith('点表制作：南向')) return 'south';
+    return null;
+  }
+  function legacyPointTableFallback(item) {
+    const text = item.answer || '';
+    if (!text.startsWith('点表制作：')) return null;
+    return { nextAction: 'point_table', direction: legacyPointTableDirection(item) };
+  }
+  const hasStructuredAction = Boolean(payload.next_action);
+  const hasStructuredParams = payload.action_params !== undefined && payload.action_params !== null;
+  const legacy = hasStructuredAction ? null : legacyPointTableFallback(payload);
+  const nextAction = payload.next_action || (legacy && legacy.nextAction) || null;
+  const actionDirection = hasStructuredAction
+    ? (hasStructuredParams
+      ? (payload.action_params.direction || null)
+      : (nextAction === 'point_table' ? legacyPointTableDirection(payload) : null))
+    : (legacy && legacy.direction) || null;
   if (nextAction) {
     const action = document.createElement('button'); action.className = 'ghost'; action.type = 'button';
     action.textContent = nextAction === 'point_table' ? '上传点表或协议并制作' : '填写工具参数';
     action.onclick = () => {
       if (state.busy) return;
-      if (nextAction === 'point_table') {
-        showPointTableForm();
-        if ((payload.answer || '').startsWith('点表制作：北向')) $('ptDirection').value = 'north';
-      }
+      if (nextAction === 'point_table') showPointTableForm(actionDirection);
       else if (typeof openEngineeringForm === 'function') openEngineeringForm(nextAction);
     };
     body.appendChild(action);
@@ -1130,12 +1187,46 @@ async function send(text, retryKey) {
     $('hint').textContent = hasFiles
       ? '正在解析点表并生成校验数采E配置包…'
       : (images.length ? '正在识别图片并检索资料…' : '正在检索资料并分析…');
-    const result = await api('/input', { method: 'POST', body, headers: { 'X-Request-Id': requestKey } });
+    const options = { method: 'POST', body, headers: { 'X-Request-Id': requestKey } };
+    const labels = {
+      privacy: '已判定资料范围', retrieval: '已检索依据', tool: '已执行工具',
+      ocr: '正在识别截图', skill: '正在处理附件', generating: '正在生成',
+    };
+    const steps = [];
+    let streamedAnswer = '';
+    let result;
+    try {
+      result = await api('/input/stream', {
+        ...options,
+        onStream(event, payload) {
+          const bubble = $('typing')?.querySelector('.bubble');
+          if (!bubble) return;
+          if (event === 'stage') {
+            const label = payload.rewritten ? '正在换词补查' : labels[payload.stage];
+            if (label && steps.at(-1) !== label) steps.push(label);
+          }
+          if (event === 'token') streamedAnswer += payload.delta;
+          bubble.classList.remove('typing');
+          bubble.innerHTML = '<div class="stream-steps">' + esc(steps.join(' → ')) + '</div>' +
+            (streamedAnswer ? fmt(streamedAnswer) : '');
+          scroll();
+        },
+      });
+    } catch (error) {
+      if (![404, 405].includes(error.status) || error.streamError) throw error;
+      result = await api('/input', options);
+    }
     clearTyping();
     if (result.kind === 'quiz') addQuizResult(result.quiz);
     else {
       rememberSession(result.chat.session_id);
       const answer = addBot(result.chat);
+      if (steps.length) {
+        const detail = document.createElement('details'); detail.className = 'stream-steps';
+        const summary = document.createElement('summary'); summary.textContent = '处理步骤';
+        detail.append(summary, document.createTextNode(steps.join(' → ')));
+        answer.querySelector('.bubble')?.prepend(detail);
+      }
       if (result.recognized_text) addRecognitionEdit(answer, result.recognized_text);
       loadSessions();
     }
@@ -1247,7 +1338,14 @@ async function openSession(id, quiet = false) {
     wrap.innerHTML = '';
     session.messages.forEach(function (message) {
       if (message.role === 'user') addUser(message.content, message.images || []);
-      else addBot({ answer: message.content, citations: message.citations || [], packages: message.packages || [], message_id: message.id });
+      else addBot({
+        answer: message.content,
+        citations: message.citations || [],
+        packages: message.packages || [],
+        message_id: message.id,
+        next_action: message.next_action || null,
+        action_params: message.action_params || null,
+      });
     });
     if (!session.messages.length) showEmpty();
     await loadSessions();
@@ -1346,13 +1444,15 @@ $('fileInput').onchange = async function (e) {
 
 const chipBox = $('chips');
 const workflowPanel = $('workflowPanel');
-async function showPointTableForm() {
+async function showPointTableForm(direction = null) {
+  workflowPanel.hidden = false;
+  const preselected = direction === 'south' || direction === 'north' ? direction : '';
   workflowPanel.innerHTML =
     '<button class="close" type="button" aria-label="关闭点表制作">✕</button>' +
     '<strong>点表制作</strong><div>选择南向或北向，上传一份数据文件，自动提取数据并填写固定模板。南向24列、北向4列，无需选择协议或另传模板。</div>' +
     '<div class="pointtable-form"><div class="pointtable-fields">' +
-    '<label for="ptDirection">方向<select id="ptDirection"><option value="south">南向</option>' +
-    '<option value="north">北向</option></select></label>' +
+    '<label for="ptDirection">方向<select id="ptDirection"><option value="">请选择方向</option>' +
+    '<option value="south">南向</option><option value="north">北向</option></select></label>' +
     '<label for="ptFile">上传数据文件（Excel/CSV/Word/PDF）<input id="ptFile" type="file" ' +
     'accept=".xlsx,.xlsm,.csv,.doc,.docx,.pdf"></label></div>' +
     '<div class="pointtable-actions"><button class="ghost" id="ptParse" type="button">解析所选文件</button>' +
@@ -1369,6 +1469,8 @@ async function showPointTableForm() {
     '<button class="primary" id="ptGenerate" type="button">生成并下载 CSV</button></div>' +
     '<div id="ptValidation" class="pointtable-note" role="status"></div></div></div>';
   workflowPanel.querySelector('.close').onclick = closeWorkflow;
+  $('ptDirection').value = preselected;
+  if (!preselected) $('ptError').textContent = '请先选择南向或北向后再解析文件';
   let parsed = null;
   const fieldNames = {
     name: '信号名称', address: '协议地址', north_address: '北向点号',
@@ -1517,10 +1619,12 @@ async function showPointTableForm() {
   $('ptDirection').onchange = resetParsed;
   $('ptFile').onchange = resetParsed;
   $('ptParse').onclick = async function () {
+    const selectedDirection = $('ptDirection').value;
+    if (!selectedDirection) { $('ptError').textContent = '请先选择南向或北向'; return; }
     const file = $('ptFile').files[0];
     if (!file) { $('ptError').textContent = '请上传一份数据文件'; return; }
     const form = new FormData();
-    form.append('direction', $('ptDirection').value);
+    form.append('direction', selectedDirection);
     form.append('file', file);
     $('ptError').textContent = '';
     $('ptParse').disabled = true;

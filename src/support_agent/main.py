@@ -40,6 +40,7 @@ from .admin_routes import router as admin_router
 from .config import Settings, get_settings, validate_runtime_settings
 from .data_routes import router as data_router
 from .db import create_schema, get_db
+from .migrations_support import verify_database_compatibility
 from .models import (
     AuditLog,
     Conversation,
@@ -54,8 +55,17 @@ from .models import (
     UserAccount,
     utcnow,
 )
-from .observability import configure_file_logging, request_observability, trace_event
+from .observability import (
+    configure_file_logging,
+    configure_tracing,
+    request_observability,
+    start_span,
+    stop_tracing,
+    stream_emitter,
+    trace_event,
+)
 from .schemas import (
+    ActionParams,
     AuthResponse,
     ChatRequest,
     ChatResponse,
@@ -121,6 +131,7 @@ from .services.rag import RAGService
 from .services.reliable_input import reliable_input
 from .services.runtime_identity import runtime_identity
 from .services.semantic import EmbeddingUnavailableError
+from .streaming import stream_response
 
 
 def locate_static_dir() -> Path | None:
@@ -148,11 +159,17 @@ STATIC_DIR = locate_static_dir()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """应用启动时创建数据库表，关闭时释放缓存连接。"""
+    """开发模式可自动建表，生产/试点启动只校验迁移版本与结构一致性。"""
     settings = get_settings()
     validate_runtime_settings(settings)
     configure_file_logging(settings.log_dir)
-    await create_schema()
+    if settings.app_env in {"production", "pilot"} or settings.auto_create_schema is False:
+        await verify_database_compatibility(settings.database_url)
+    else:
+        await create_schema()
+    tracer_provider = configure_tracing(
+        settings.otel_exporter_otlp_endpoint, settings.otel_service_name,
+    )
     backup_task = asyncio.create_task(backup_loop(settings)) if (
         settings.automatic_backup_enabled and settings.database_url.startswith("sqlite")
     ) else None
@@ -165,7 +182,10 @@ async def lifespan(_: FastAPI):
                 await backup_task
             except asyncio.CancelledError:
                 pass
-        await close_store()
+        try:
+            await close_store()
+        finally:
+            await asyncio.to_thread(stop_tracing, tracer_provider)
 
 
 app = FastAPI(
@@ -612,6 +632,14 @@ async def chat(
     return await _answer_chat(request, db, settings, response, user)
 
 
+@app.post("/chat/stream")
+async def chat_stream(
+    request: ChatRequest, db: DbDep, settings: SettingsDep,
+    response: Response, user: AuthenticatedUser,
+):
+    return stream_response(lambda: _answer_chat(request, db, settings, response, user))
+
+
 async def _answer_chat(
     request: ChatRequest, db: AsyncSession, settings: Settings, response: Response,
     user: UserAccount | None, *, has_attachments: bool = False,
@@ -628,9 +656,10 @@ async def _answer_chat(
         )
     response.headers.update(decision.headers)
     try:
-        return await SupportAgent(db, settings, reader=user).respond(
-            request.message, request.session_id, user_id, has_attachments=has_attachments,
-        )
+        with start_span("smartpv.chat.respond", attachments=has_attachments):
+            return await SupportAgent(db, settings, reader=user).respond(
+                request.message, request.session_id, user_id, has_attachments=has_attachments,
+            )
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
     except LookupError as exc:
@@ -747,6 +776,20 @@ async def unified_input(
     return validated
 
 
+@app.post("/input/stream")
+async def input_stream(
+    db: DbDep, settings: SettingsDep, response: Response, user: AuthenticatedUser,
+    file: OptionalQuizUpload = None,
+    files: Annotated[list[UploadFile] | None, File()] = None,
+    message: Annotated[str | None, Form()] = None,
+    session_id: Annotated[str | None, Form()] = None,
+    x_request_id: Annotated[str | None, Header()] = None,
+):
+    return stream_response(lambda: unified_input(
+        db, settings, response, user, file, files, message, session_id, x_request_id,
+    ))
+
+
 async def process_unified_input(
     db, settings, response, user, file=None, files=None, message=None, session_id=None,
 ) -> UnifiedInputResponse:
@@ -777,6 +820,8 @@ async def process_unified_input(
     )
 
     if image_uploads or pack_uploads:
+        if image_uploads and (emit := stream_emitter.get()) is not None:
+            emit("stage", {"stage": "ocr"})
         total_images = 0
         total_all = 0
         for upload in image_uploads:
@@ -843,6 +888,8 @@ async def process_unified_input(
         classified_packs = []
 
     if is_oam_request:
+        if (emit := stream_emitter.get()) is not None:
+            emit("stage", {"stage": "skill", "name": "oam_pack"})
         return await _process_oam_pack_turn(
             db=db,
             settings=settings,
@@ -1541,6 +1588,7 @@ async def get_session(
     ).all()
     images: dict[str, list[MessageImageView]] = {}
     packages: dict[str, list[GeneratedPackageView]] = {}
+    action_meta: dict[str, dict] = {}
     if messages:
         msg_ids = [message.id for message in messages]
         rows = (await db.execute(select(MessageImage.id, MessageImage.message_id,
@@ -1573,6 +1621,29 @@ async def get_session(
                     label=str(meta_summary.get("label") or ""),
                 )
             )
+        action_logs = (
+            await db.scalars(
+                select(AuditLog)
+                .where(
+                    AuditLog.resource == session_id,
+                    AuditLog.action == "business_skill_activated",
+                )
+                .order_by(AuditLog.created_at)
+            )
+        ).all()
+        for log in action_logs:
+            detail = log.detail or {}
+            mid = detail.get("message_id")
+            if mid and detail.get("next_action"):
+                raw_params = detail.get("action_params")
+                action_meta[str(mid)] = {
+                    "next_action": detail.get("next_action"),
+                    "action_params": (
+                        ActionParams.model_validate(raw_params)
+                        if isinstance(raw_params, dict)
+                        else None
+                    ),
+                }
     return SessionResponse(
         id=conversation.id,
         user_id=conversation.user_id,
@@ -1581,6 +1652,7 @@ async def get_session(
             update={
                 "images": images.get(message.id, []),
                 "packages": packages.get(message.id, []),
+                **action_meta.get(message.id, {}),
             }) for message in messages],
     )
 

@@ -4,6 +4,7 @@ function element(){
   const el={children:[],style:{},value:'',removed:false,appendChild(c){this.children.push(c);},
     setAttribute(){},focus(){},remove(){this.removed=true;},querySelectorAll(){return [];}};
   Object.defineProperty(el,'innerHTML',{set(html){
+    this.html=html;
     for(const match of html.matchAll(/id="([^"]+)"/g))elements.set(match[1],element());
     this.form=element();
   }});
@@ -13,7 +14,11 @@ function element(){
 const context={document:{createElement:element,body:element()},state:{busy:false,userId:'alice'},
   chipBox:element(),$:id=>elements.get(id),send:text=>sent.push(text),showLogin:()=>{},
   wrap:element(),fmt:s=>s,stateBlock:()=>null,scroll:()=>{},
-  showPointTableForm:()=>elements.set('ptDirection',element())};
+  showPointTableForm:(direction = null)=>{
+    const dirEl=element();
+    dirEl.value=(direction==='south'||direction==='north')?direction:'';
+    elements.set('ptDirection',dirEl);
+  }};
 vm.createContext(context);
 context.window = context;
 vm.runInContext(fs.readFileSync('static/answer-format.js','utf8'),context);
@@ -39,4 +44,37 @@ vm.runInContext(html.slice(html.indexOf('function addBot('),html.indexOf('functi
 context.addBot({answer:'点表制作：北向，上传设备协议Word/PDF。',next_action:'point_table'});
 context.wrap.children.at(-1).children[0].children[0].onclick();
 assert.equal(elements.get('ptDirection').value,'north');
-console.log('两种工具参数表单、统一聊天提交、注销清理、北向点表入口：全部通过');
+
+// 2. 新消息携带 action_params.direction=north 且改写文案，仍按结构化预选 north
+context.addBot({answer:'已开启点位整理流程。',next_action:'point_table',action_params:{direction:'north'}});
+context.wrap.children.at(-1).children[0].children[0].onclick();
+assert.equal(elements.get('ptDirection').value,'north');
+
+// 3. 新消息携带 action_params.direction=south
+context.addBot({answer:'自定义点表指引。',next_action:'point_table',action_params:{direction:'south'}});
+context.wrap.children.at(-1).children[0].children[0].onclick();
+assert.equal(elements.get('ptDirection').value,'south');
+
+// 4. 新消息显式给出 action_params.direction=null 时必须留空，即使文案包含“北向”
+context.addBot({answer:'点表制作：北向与南向请先确认。',next_action:'point_table',action_params:{direction:null}});
+context.wrap.children.at(-1).children[0].children[0].onclick();
+assert.equal(elements.get('ptDirection').value,'');
+
+// 5. 纯历史无结构化字段旧消息仍支持兼容按钮与方向
+context.addBot({answer:'点表制作：南向，上传设备协议Word/PDF。'});
+context.wrap.children.at(-1).children[0].children[0].onclick();
+assert.equal(elements.get('ptDirection').value,'south');
+
+// 6. 验证 openWorkflow 非点表分支不会因不存在的 preselected 变量或 ptDirection 抛错
+const wfEl=element();
+const wfContext={
+  WORKFLOWS:{oam:{title:'数采E',description:'描述',placeholder:'请输入'},pointTable:{label:'点表',placeholder:'上传'}},
+  workflowPanel:wfEl,chipBox:element(),input:{placeholder:'',focus(){}},defaultPlaceholder:'问点什么',
+  esc:s=>s,closeWorkflow:()=>{},showPointTableForm:()=>{},
+};
+vm.createContext(wfContext);
+vm.runInContext(html.slice(html.indexOf('function openWorkflow('),html.indexOf('Object.entries(WORKFLOWS)')),wfContext);
+wfContext.openWorkflow('oam');
+assert(wfEl.html.includes('数采E'));
+
+console.log('两种工具参数表单、统一聊天提交、注销清理、北向与结构化点表入口、非点表分支：全部通过');
