@@ -11,6 +11,14 @@ Windows 桌面客户端使用独立窗口，左侧历史对话、右侧聊天；
 
 当前版本 **v1.18.0**，提供 Windows 本机桌面客户端、AutoDL 隐私分流与逐文档授权、对话式数采 E 配置改包、自动备份与恢复校验、离线回答验收和离线安装/升级/回退。适合小范围试用，回答质量与协议解析仍需结合实际资料和现场结果验收。部署步骤见 [本机运行与验收](docs/local_operations.md) 与 [生产试点手册](docs/production_pilot.md)。
 
+### 开发分支阶段进展（Unreleased）
+
+当前 `snapshot/gemini-2026-12-11` 分支在 `v1.18.0` 正式基线之后新增并落地了以下阶段成果（`CHANGELOG.md` 保持 `[Unreleased]`）：
+
+- **第一梯队能力与系统优化**：新增 SSE 流式聊天与处理步骤反馈（兼容数采 E 改包 ZIP 交付）、OpenTelemetry 追踪（[docker-compose.observability.yml](docker-compose.observability.yml)）、可选本地 ONNX 精排与受控重搜（默认关闭）、统一技能与意图路由、清理已取消工单业务的废弃逻辑及 RAG 检索缓存优化。
+- **第二梯队 P0-A 评测与门禁体系**：拆分 `retrieval_only`、`offline_agent` 与 `application_e2e` 三模式离线评测；建立 12 项多步业务任务评测（`T01`–`T12`，当前已实现子集 4/4 通过，未开发能力明确标为 `not_implemented`），支持场景契约与 T11 `Decimal` 精确数值/单位校验及 CLI 门禁（`scripts/run_acceptance.py --task-eval`）。
+- **第二梯队 P0-B1 与 B1-PG01 数据库迁移基线**：引入 Alembic 管理 18 张业务表初始迁移（[0001_initial_schema.py](migrations/versions/0001_initial_schema.py)），新增 `scripts/migrate.py` 与 `scripts/check_schema.py`，将 `pilot`/`production` 启动与自动建表解耦；已完成一次性隔离 `PostgreSQL 16 + pgvector` 容器迁移、最小权限角色与启动实测（当前仍待 Codex 独立复验，且尚未切换既有本机 SQLite 业务库；后续开发、测试与生产架构将统一向 PostgreSQL 演进）。
+
 图片可连续粘贴或多选上传，暂存预览后点击发送；最多6张，逐张本机识图整理后合并分析。发送失败保留草稿。
 
 对话文字与新上传图片保存在本机数据库，重开页面或服务后自动恢复当前账号上次打开的对话。历史列表可加载更早记录；已明确新建的空白对话不会自动切回旧会话。
@@ -148,12 +156,12 @@ PRIVACY_ROUTING_ENABLED=true
 |---|---|
 | 网页 | HTML / CSS / 原生 JavaScript，目前未使用 Vue 或 React |
 | 后端 | Python、FastAPI、Pydantic、Uvicorn |
-| 数据存储 | SQLAlchemy；本机 SQLite，可选 PostgreSQL / pgvector |
-| 检索 | 字符及关键词打分、向量检索、场景元数据与资料版本提示 |
-| 本机推理 | 可选 ONNX Runtime 语义向量；RapidOCR 图片文字识别 |
-| 问答与流程 | OpenAI 兼容模型接口、工具调用、LangGraph 状态流程、人工确认 |
-| 运行保障 | 服务端会话和角色权限、审计、轮转日志、缓存与限流；可选 Redis |
-| 部署与验证 | Docker Compose、pytest、Ruff、离线评测工具 |
+| 数据存储 | SQLAlchemy、Alembic 数据库迁移管理；本机 SQLite，可选 PostgreSQL / pgvector |
+| 检索 | 字符及关键词打分、向量检索、可选本地 ONNX 精排与受控重搜、场景元数据与资料版本提示 |
+| 本机推理 | 可选 ONNX Runtime 语义向量/精排；RapidOCR 图片文字识别 |
+| 问答与流程 | OpenAI 兼容模型接口、SSE 流式输出、工具调用、LangGraph 状态流程、人工确认 |
+| 运行保障 | 服务端会话和角色权限、审计、OpenTelemetry 追踪、轮转日志、缓存与限流；可选 Redis |
+| 部署与验证 | Docker Compose、pytest、Ruff、三模式与 12 项多步任务离线评测门禁 |
 
 默认 `hash` 向量用于轻量试用，不具备语义模型的理解能力。启用 ONNX 需安装 `semantic` 可选依赖并另行准备模型文件；切换向量后端后需重新构建对应语料向量，操作前先备份。
 
@@ -179,6 +187,9 @@ admin 可在管理中心创建和下载 SQLite 在线快照与资料备份。恢
 .\.venv\Scripts\smartpv-agent.exe doctor
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\ruff.exe check src tests
+.\.venv\Scripts\python.exe scripts/run_acceptance.py --task-eval --implemented-only-gate
+.\.venv\Scripts\python.exe scripts/migrate.py --check
+.\.venv\Scripts\python.exe scripts/check_schema.py --json
 ```
 
 历史性能、覆盖率和评测结果对应各自的测试环境与语料，不作为当前所有场景的准确率或响应时间保证。具体记录见 [更新日志](CHANGELOG.md) 和 [架构说明](docs/architecture.md)。
@@ -186,6 +197,10 @@ admin 可在管理中心创建和下载 SQLite 在线快照与资料备份。恢
 ## 文档导航
 
 - [更新日志](CHANGELOG.md)：版本与变更记录。
+- [第二梯队实施计划](docs/tier2_implementation_v2.md)：第二梯队分阶段开发边界与验收目标。
+- [评测体系与门禁说明](docs/tier2_evaluation.md)：三模式离线评测与 12 项多步任务评测口径。
+- [B1-PG01 真实隔离 PostgreSQL 验证报告](docs/tier2_p0b_pg01_report.md)：PostgreSQL 16 + pgvector 空库迁移与最小权限启动验证记录。
+- [多端与独立客户端规划](docs/remote_client_plan_2026-12-15.md)：账号级数据隔离、跨端同步与桌面端后续规划。
 - [生产试点手册](docs/production_pilot.md)：AutoDL 试点部署（无卡/GPU）、凭据轮换、非 root 运行与负载验收。
 - [企业运行框架](docs/enterprise_framework.md)：管理中心、备份恢复与本机运行。
 - [后续建设计划](docs/enterprise_build_plan.md)：数据质量、业务验收及部署事项。
