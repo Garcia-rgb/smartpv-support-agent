@@ -15,7 +15,7 @@ Windows 桌面客户端使用独立窗口，左侧历史对话、右侧聊天；
 
 - **数据库检查**　发现额外唯一索引、唯一约束、意外的服务端默认值及部分索引时，拒绝不匹配的升级、纳管或启动。保留对象和差异类别，隐藏默认表达式及索引过滤条件原文。
 - **测试诊断**　验证实际调用处的异常退出、非法 JSON 和合成敏感标记，不在失败报告中直接展开子进程输出。详见 [PG02 最终验收](docs/tier2_p0b_pg02_final_review_codex.md)。
-- **隔离恢复**　运行 `python scripts/pg_restore_drill.py --json`，用一次性 PostgreSQL 16 容器验证合成数据恢复、应用回读、中途回滚及清理。见[运行条件](docs/deployment.md#隔离备份与恢复演练)和[独立验收](docs/tier2_p0b_pg03_review_codex.md)。默认数据库仍为 SQLite，下一步推进 PG04。
+- **隔离恢复**　运行 `python scripts/pg_restore_drill.py --json`，用一次性 PostgreSQL 16 容器验证合成数据恢复、应用回读、中途回滚及清理。见[运行条件](docs/deployment.md#隔离备份与恢复演练)和[独立验收](docs/tier2_p0b_pg03_review_codex.md)。默认数据库仍为 SQLite，下一步推进 [PG04](docs/tier2_p0b_pg04.md)。
 
 ### v1.19.0 引入的功能
 
