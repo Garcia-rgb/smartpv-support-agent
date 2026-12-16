@@ -1,12 +1,12 @@
 # B1-PG03｜PostgreSQL 备份与隔离恢复演练
 
-2026-12-16 · AFK，待用户转发 Gemini 实施 · [PG02 验收](tier2_p0b_pg02_final_review_codex.md) · [协作流程](agent_workflow.md)
+2026-12-16 · AFK，R2 验收通过，[独立复验与合并返修](tier2_p0b_pg03_review_codex.md) · [PG02 验收](tier2_p0b_pg02_final_review_codex.md) · [协作流程](agent_workflow.md)
 
 ## 目标和边界
 
 自部署维护人员要能证明归档可用。提供一个从仓库运行的隔离演练入口，自动完成造数、导出、独立恢复、校验、失败退出和清理。实现范围为演练脚本、配套测试、必要的测试夹具、运行手册和报告。现有 services/backups.py 和 restore_drill.py 仍服务于 SQLite。不要把 PG 归档接入现有网页恢复接口或安排线上定时任务。禁止操作已有容器、挂载已有数据卷、传入真实源库、覆盖非空库、修改 0001、默认数据库、Redis 或桌面端。
 
-## Codex 预实验（一次性验证，尚无仓库内工具）
+## Codex 预实验（一次性验证，当时尚无仓库内工具）
 
 复用 tests/test_pg_b1_pg02.py 的临时容器思路。pgvector/pgvector:pg16，pg_dump 16.15，vector 0.8.6。同一新建容器内建合成源库和两个独立的 template0 空库。源码 migrate.py 建 0001。会话、含微秒和时区的中文消息、图片、OAM、资料和 384 维向量各一条。pg_dump -Fc 导出，pg_restore --single-transaction --exit-on-error --no-owner --no-privileges 恢复到正常目标库。check_schema.py --json 确认 ok、18 表和正确版本。18 张业务表加版本表的有序内容摘要相等，图片、OAM 的 SHA-256 前十位分别为 d8df21ff5c 和 ee4ffae901（仅为 4 字节合成样本）。另将归档副本截断到 512 字节，pg_restore 退出 1，另一空库 public 表数 0，源库摘要不变。未验证跨主机、角色与权限、在线写入或真实灾备。截断失败不能证明写入中途回滚。
 

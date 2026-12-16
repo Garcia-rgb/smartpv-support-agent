@@ -1,6 +1,6 @@
 # 光伏电站技术支持 Agent
 
-[![version](https://img.shields.io/badge/version-1.19.1-blue)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-1.20.0-blue)](CHANGELOG.md)
 [![python](https://img.shields.io/badge/python-3.11%2B-3776ab)](pyproject.toml)
 [![license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
@@ -9,13 +9,13 @@
 
 Windows 桌面客户端使用独立窗口，左侧历史对话、右侧聊天；管理功能在遮罩窗口内打开。新建会话立即保存到数据库。
 
-当前主分支版本 **v1.19.1**，提供 Windows 本机桌面客户端、AutoDL 隐私分流与逐文档授权、对话式数采 E 配置改包、自动备份与恢复校验、离线回答验收和离线安装/升级/回退。适合小范围试用，回答质量与协议解析仍需结合实际资料和现场结果验收。部署步骤见 [本机运行与验收](docs/local_operations.md) 与 [生产试点手册](docs/production_pilot.md)。
+当前主分支版本 **v1.20.0**，提供 Windows 本机桌面客户端、AutoDL 隐私分流与逐文档授权、对话式数采 E 配置改包、自动备份与恢复校验、离线回答验收和离线安装/升级/回退。适合小范围试用，回答质量与协议解析仍需结合实际资料和现场结果验收。部署步骤见 [本机运行与验收](docs/local_operations.md) 与 [生产试点手册](docs/production_pilot.md)。
 
-### v1.19.1 修复与验收
+### v1.20.0 PostgreSQL 隔离恢复演练
 
 - **数据库检查**　发现额外唯一索引、唯一约束、意外的服务端默认值及部分索引时，拒绝不匹配的升级、纳管或启动。保留对象和差异类别，隐藏默认表达式及索引过滤条件原文。
 - **测试诊断**　验证实际调用处的异常退出、非法 JSON 和合成敏感标记，不在失败报告中直接展开子进程输出。详见 [PG02 最终验收](docs/tier2_p0b_pg02_final_review_codex.md)。
-- **下一阶段**　[PG03 备份恢复](docs/tier2_p0b_pg03.md) 已完成隔离预实验，可复用的演练工具待开发。
+- **隔离恢复**　运行 `python scripts/pg_restore_drill.py --json`，用一次性 PostgreSQL 16 容器验证合成数据恢复、应用回读、中途回滚及清理。见[运行条件](docs/deployment.md#隔离备份与恢复演练)和[独立验收](docs/tier2_p0b_pg03_review_codex.md)。默认数据库仍为 SQLite，下一步推进 PG04。
 
 ### v1.19.0 引入的功能
 

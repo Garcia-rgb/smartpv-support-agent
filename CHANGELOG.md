@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-16
+
+[PG03-R2 独立验收通过](docs/tier2_p0b_pg03_review_codex.md)。新增合成数据隔离恢复演练。容器核对标签，匿名卷按挂载名称核实。下方为历次交付记录，未切换默认后端。
+
+### 2026-12-16 · 第二梯队 B1-PG03 最终局部补修（自定义类型防护与卷清单/标签核验）
+- **目标库自定义类型与其他用户对象拦截**：在 `src/support_agent/pg_restore_drill.py` 新增 `_collect_database_user_objects`，将检测范围扩展至非系统 schema 下的 `pg_type`（排除行类型/自动数组类型/扩展依赖类型）以及自定义操作符、排序规则、转换、全文检索配置/词典/解析器/模板和发布，并以刚创建的 `template0` 空库 `restore_db` 建立基线对照；在真实 PG 容器验证 `public.drill_state` 枚举与 `public.drill_port` 域均在调用 `pg_restore` 前被拒绝，同时保留 `_drill_fault` 专属故障注入与真实事务回滚。
+- **卷清单四态判定与 `run_id` 标签读回核验**：为 `PgDrillSession` 增加 `volume_inventory_state`（区分 `not_applicable` / `verified_empty` / `verified_list` / `query_failed`）、`container_label_verified`、`_inspect_container_volumes()` 与 `_verify_container_label()`，在 `docker rm -f -v` 前执行一次卷清单重查且拒绝删除标签不匹配的容器，确保 `inspect` 失败不再误报 `not_created` 与 `ok=true` 而是返回 `unverified` 与 `CLEANUP_UNVERIFIED`（并保留先发生业务失败的原始分类）；同步将 [B1-PG03 交付报告](docs/tier2_p0b_pg03_report.md) 中的本机 `file:///` 链接改为仓库相对路径并追加第 11 节验证记录。
+- **最终模块验证与清理证据**：全仓 Ruff 退出码 `0`；PG03 全模块统一回归（含真实单命令 CLI 与 R1/R2 用例）`10 passed in 208.40s`（退出码 `0`，日志存 `.pytest-runs/pg03_r2_module.log`），宿主机无残留 `smartpv-b1pg03-` 容器，匿名卷核实见独立验收；按策略未重复执行 PG01、PG02、全量 `pytest` 与 Node 测试。
+
+### 2026-12-16 · 第二梯队 B1-PG03-R1（PostgreSQL 演练合并返修）
+- **[Codex R1 复验](docs/tier2_p0b_pg03_review_codex.md#r1-复验与剩余补修)**：原始反例修复，文档及入口检查通过。自定义类型未阻止恢复、卷清单查询失败仍可误报成功，PG03 待补修。下方为交付记录。
+- **非空目标严格防护与清理可靠性**：在 `src/support_agent/pg_restore_drill.py` 新增 `inspect_database_user_objects`（拦截非 `public` schema 的表、纯函数、扩展及非演练库的事件触发器，严格按库登记允许 `_drill_fault`）；为临时容器引入 `run_id` 标签设置、`docker inspect` 追踪、`docker rm -f -v`、幂等清理（`cleaned`/`residual`/`unverified`/`not_created`）与安全子进程包装，清理结果直接门禁最终 `ok` 与退出码且不掩盖原有业务报错（标签读回核验于 2026-12-16 最终局部补修中补齐）。
+- **文档快照比对、ORM 多消息统计与入口配置隔离**：在 `verify_restored_database` 补齐 `source_documents`（ID/文件名/`checksum`/UTC 微秒）与实体的微秒时间戳比对（文档、附件与时间篡改各自独立上报错误分类），在同会话扩展第 2 条消息并修复 `_verify_app_layer_readback` 对消息数的真实统计；`scripts/pg_restore_drill.py` 改为参数解析后延迟导入，并新增 `_ensure_orm_models_loaded()` 隔离无效 `.env` 与继承 `DATABASE_URL`；全仓 Ruff 退出码 `0`，PG03 模块全量 8 项测试（含单命令 CLI 与四组 R1 返修用例）全部通过（`8 passed in 108.77s`，日志存 `.pytest-runs/pg03_r1_module.log`），容器与标签过滤结果为空，详见 [B1-PG03 交付报告](docs/tier2_p0b_pg03_report.md)。
+
+### 2026-12-16 · 第二梯队 B1-PG03（PostgreSQL 备份与隔离恢复演练）
+- **[Codex 独立验收部分通过](docs/tier2_p0b_pg03_review_codex.md)**。正常恢复与中途回滚通过。非空目标判定、失败清理、文档快照比对及入口环境隔离需合并返修。下列为交付记录。
+- **可复用演练模块与单命令入口**：新增 `src/support_agent/pg_restore_drill.py` 与 `scripts/pg_restore_drill.py`，自动管理一次性 `pgvector/pgvector:pg16` 容器（`smartpv-b1pg03-` 前缀、回环端口、不挂已有卷、不读 `.env`），串联 `scripts/migrate.py` 源库初始化、多用户/二进制/UTC 微秒/384 维向量造数、原生 `pg_dump -Fc`（记录长度与 SHA-256）、`pg_restore --single-transaction --exit-on-error --no-owner --no-privileges` 独立 `template0` 空库恢复，以及覆盖 18 张业务表+版本表、`check_schema.py`、SHA-256、矢量数值与 ORM 应用层回读的 8 项验证（输出脱敏，明示不恢复所有者与 ACL）。
+- **防误操作与故障注入验证**：新增 `tests/test_pg_b1_pg03.py`，覆盖源库/非受管/非空目标写前拒绝、SHA-256 失配写前阻断、512 字节截断归档失败、私有 `_drill_fault` 事件触发器在完整归档建至第 5 表时触发单事务回滚归零并 `DROP DATABASE` 丢弃失败库，以及同行数下单字节附件篡改（`ATTACHMENT_HASH_MISMATCH`）和用户归属篡改（`OWNERSHIP_MISMATCH`）反例；修正脚本导入顺序使 `src/` 优先于 `.localdeps/`，无需手动配置 `PYTHONPATH` 即可直接执行。
+- **验证与清理结果**：全仓 Ruff 退出码 `0`；PG03 模块回归 `4 passed in 79.17s`（日志存 `.pytest-runs/pg03_module.log`）；无手动 `PYTHONPATH` 单命令 `python scripts/pg_restore_drill.py --json` 退出码 `0`（`31280ms`，脱敏结果存 `.pytest-runs/pg03_cli_drill.json`）；容器零残留，复用 `b257c3b` 已验 PG01/PG02 结果，未运行无关全量或 Node 测试；同步更新 [部署说明](docs/deployment.md) 与 [B1-PG03 交付报告](docs/tier2_p0b_pg03_report.md)。
+
 ## [1.19.1] - 2026-12-16
 
 [PG02 最终验收通过](docs/tier2_p0b_pg02_final_review_codex.md)。修复 PostgreSQL 额外唯一限制、部分索引和服务端默认值漏检，减少诊断输出与 pytest 失败报告中的敏感内容回显。下列返修过程按时间倒序保留。默认后端与历史数据库未切换。[PG03](docs/tier2_p0b_pg03.md) 已完成隔离可行性验证，尚未交付工具。
