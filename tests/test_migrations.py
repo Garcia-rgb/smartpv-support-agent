@@ -18,6 +18,7 @@ from support_agent.config import get_settings
 from support_agent.db import Base
 from support_agent.main import app
 from support_agent.migrations_support import (
+    _normalize_server_default,
     inspect_schema,
     render_offline_sql,
     upgrade_database,
@@ -331,6 +332,17 @@ def test_migrate_and_check_schema_cli_scripts(tmp_path):
         ["--database-url", "sqlite+aiosqlite:///./support_agent.db"],
     )
     assert real_guard.returncode != 0
+
+
+def test_normalize_server_default_variants():
+    assert _normalize_server_default(None) is None
+    assert _normalize_server_default("   ") is None
+    assert _normalize_server_default(sa.DefaultClause("0")) == "0"
+    assert _normalize_server_default(sa.DefaultClause(sa.text("now()"))) == "now()"
+    assert _normalize_server_default("'user'::character varying") == "'user'"
+    assert _normalize_server_default("(('anonymous'::text))") == "'anonymous'"
+    assert _normalize_server_default("((0))") == "0"
+    assert _normalize_server_default("''::text") == "''"
 
 
 @pytest.mark.skipif(

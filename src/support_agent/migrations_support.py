@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import shutil
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -95,6 +97,78 @@ def restore_sqlite_file(backup_path: str | Path, database_url: str) -> Path:
     return db_path
 
 
+_PG_TYPE_CAST_RE = re.compile(
+    r"::(?:character varying|varchar|text|integer|bigint|smallint|boolean|bool|"
+    r"double precision|real|numeric|jsonb?|timestamp(?:\s+with(?:out)?\s+time\s+zone)?)"
+    r"(?:\(\d+(?:,\s*\d+)?\))?$",
+    re.IGNORECASE,
+)
+
+
+def _strip_outer_parens(text: str) -> str:
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        balanced = True
+        for idx, ch in enumerate(text):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(text) - 1:
+                    balanced = False
+                    break
+        if not balanced or depth != 0:
+            break
+        text = text[1:-1].strip()
+    return text
+
+
+def _normalize_server_default(raw: Any) -> str | None:
+    """Normalize DB column server_default expressions without reading Python defaults."""
+    if raw is None:
+        return None
+    value = raw.arg if hasattr(raw, "arg") else raw
+    text = str(value).strip()
+    if not text:
+        return None
+    text = _strip_outer_parens(text)
+    text = _PG_TYPE_CAST_RE.sub("", text).strip()
+    text = _strip_outer_parens(text)
+    return text or None
+
+
+def _is_constraint_backing_index(
+    dialect: str,
+    idx: dict[str, Any],
+    act_uc_names: set[str],
+) -> bool:
+    """Return True only when an index is an internal backing index for a table constraint."""
+    if idx.get("duplicates_constraint"):
+        return True
+    if bool(idx.get("unique")) and idx.get("name") in act_uc_names:
+        return True
+    if dialect == "sqlite" and (idx.get("name") or "").startswith("sqlite_autoindex_"):
+        return True
+    return False
+
+
+def _actual_index_has_filter(idx: dict[str, Any]) -> bool:
+    """Return True when the reflected database index defines a WHERE filter predicate."""
+    opts = idx.get("dialect_options") or {}
+    for key, value in opts.items():
+        if str(key).endswith("_where") and value is not None and str(value).strip():
+            return True
+    return False
+
+
+def _expected_index_has_filter(idx: sa.Index, dialect: str) -> bool:
+    """Return True when the ORM Index explicitly declares a dialect WHERE predicate."""
+    opts = getattr(idx, "dialect_options", None) or {}
+    dialect_opts = opts.get(dialect) or {}
+    where_clause = dialect_opts.get("where")
+    return where_clause is not None and bool(str(where_clause).strip())
+
+
 def _normalize_type_family(
     col_type: Any, sync_conn: Connection, table_name: str, col_name: str
 ) -> str:
@@ -172,6 +246,24 @@ def _inspect_sync(sync_conn: Connection, head_revision: str | None) -> SchemaChe
                 diffs.append(
                     f"{table_name}.{col_name}: 类型期望 {exp_fam}，实际 {act_fam}"
                 )
+            exp_default = _normalize_server_default(exp_col.server_default)
+            act_default = _normalize_server_default(act_col.get("default"))
+            if exp_default != act_default:
+                if exp_default is None:
+                    diffs.append(
+                        f"{table_name}.{col_name}: 多余服务端默认值"
+                        "（数据库存在未声明的默认值表达式，已脱敏）"
+                    )
+                elif act_default is None:
+                    diffs.append(
+                        f"{table_name}.{col_name}: 缺少服务端默认值"
+                        "（模型声明了服务端默认值，数据库未设置）"
+                    )
+                else:
+                    diffs.append(
+                        f"{table_name}.{col_name}: 服务端默认值不匹配"
+                        "（数据库表达式与模型声明不一致，已脱敏）"
+                    )
 
         exp_pk = [c.name for c in table.primary_key.columns]
         act_pk = insp.get_pk_constraint(table_name).get("constrained_columns") or []
@@ -201,31 +293,93 @@ def _inspect_sync(sync_conn: Connection, head_revision: str | None) -> SchemaChe
         for extra_fk in sorted(act_fks - exp_fks):
             diffs.append(f"{table_name}: 多余外键 {extra_fk}")
 
-        exp_uniques = {
-            tuple(col.name for col in uc.columns)
-            for uc in table.constraints
-            if isinstance(uc, sa.UniqueConstraint)
-        } | {
+        exp_unique_constraints = [
+            uc for uc in table.constraints if isinstance(uc, sa.UniqueConstraint)
+        ]
+        exp_uc_counts = Counter(
+            tuple(col.name for col in uc.columns) for uc in exp_unique_constraints
+        )
+        exp_uc_names = {uc.name for uc in exp_unique_constraints if uc.name}
+        exp_uniques = set(exp_uc_counts) | {
             tuple(col.name for col in idx.columns) for idx in table.indexes if idx.unique
         }
+        act_unique_constraints = insp.get_unique_constraints(table_name)
+        act_uc_names = {uc.get("name") for uc in act_unique_constraints if uc.get("name")}
+        raw_act_indexes = insp.get_indexes(table_name)
+
         act_uniques = {
-            tuple(uc["column_names"]) for uc in insp.get_unique_constraints(table_name)
+            tuple(uc["column_names"]) for uc in act_unique_constraints
         } | {
-            tuple(idx["column_names"])
-            for idx in insp.get_indexes(table_name)
-            if idx.get("unique")
+            tuple(idx["column_names"]) for idx in raw_act_indexes if idx.get("unique")
         }
         for missing_uq in sorted(exp_uniques - act_uniques):
             diffs.append(f"{table_name}: 缺少唯一约束 {missing_uq}")
 
+        act_uc_by_cols: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
+        for uc in act_unique_constraints:
+            act_uc_by_cols[tuple(uc["column_names"])].append(uc)
+        for cols in sorted(act_uc_by_cols):
+            expected_count = exp_uc_counts.get(cols, 0)
+            group = act_uc_by_cols[cols]
+            if len(group) <= expected_count:
+                continue
+            default_pg_name = f"{table_name}_{'_'.join(cols)}_key"
+            ordered = sorted(
+                group,
+                key=lambda uc: (
+                    0
+                    if (
+                        uc.get("name") in exp_uc_names
+                        or uc.get("name") == default_pg_name
+                    )
+                    else 1,
+                    uc.get("name") or "",
+                ),
+            )
+            for extra_uc in ordered[expected_count:]:
+                uc_name = extra_uc.get("name") or "<unnamed>"
+                diffs.append(f"{table_name}: 多余唯一约束 {uc_name} {cols}")
+
         act_indexes = {
             (idx["name"], tuple(idx["column_names"]), bool(idx.get("unique")))
-            for idx in insp.get_indexes(table_name)
+            for idx in raw_act_indexes
+        }
+        act_index_filters = {
+            (idx["name"], tuple(idx["column_names"]), bool(idx.get("unique"))): (
+                _actual_index_has_filter(idx)
+            )
+            for idx in raw_act_indexes
+        }
+        act_standalone_indexes = {
+            (idx["name"], tuple(idx["column_names"]), bool(idx.get("unique")))
+            for idx in raw_act_indexes
+            if not _is_constraint_backing_index(dialect, idx, act_uc_names)
+        }
+        exp_indexes = {
+            (idx.name, tuple(c.name for c in idx.columns), bool(idx.unique))
+            for idx in table.indexes
         }
         for idx in sorted(table.indexes, key=lambda item: item.name or ""):
             expected_idx = (idx.name, tuple(c.name for c in idx.columns), bool(idx.unique))
             if expected_idx not in act_indexes:
                 diffs.append(f"{table_name}: 缺少索引 {expected_idx}")
+                continue
+            exp_has_filter = _expected_index_has_filter(idx, dialect)
+            act_has_filter = act_index_filters.get(expected_idx, False)
+            if act_has_filter != exp_has_filter:
+                cols = tuple(c.name for c in idx.columns)
+                if not exp_has_filter and act_has_filter:
+                    diffs.append(
+                        f"{table_name}: 索引 {idx.name} {cols} 存在未声明的过滤条件"
+                        "（部分索引，已脱敏）"
+                    )
+                else:
+                    diffs.append(
+                        f"{table_name}: 索引 {idx.name} {cols} 缺少预期过滤条件（已脱敏）"
+                    )
+        for extra_idx in sorted(act_standalone_indexes - exp_indexes):
+            kind = "多余唯一索引" if extra_idx[2] else "多余索引"
+            diffs.append(f"{table_name}: {kind} {extra_idx}")
 
     ok = (
         current_revision == head_revision

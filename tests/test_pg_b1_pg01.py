@@ -58,9 +58,61 @@ def _run_clean_python(
 
 
 def _assert_no_secret_leak(proc: subprocess.CompletedProcess, *secrets_to_hide: str) -> None:
-    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    for secret in secrets_to_hide:
-        assert secret not in combined, f"命令输出泄露敏感凭据/连接串片段: {secret!r}"
+    __tracebackhide__ = True
+    stdout_text = proc.stdout or ""
+    stderr_text = proc.stderr or ""
+    for idx, secret in enumerate(secrets_to_hide):
+        if not secret:
+            continue
+        if secret in stdout_text:
+            pytest.fail(f"SECRET_LEAK_DETECTED: stdout 泄露第 {idx + 1} 项受保护凭据/敏感标记")
+        if secret in stderr_text:
+            pytest.fail(f"SECRET_LEAK_DETECTED: stderr 泄露第 {idx + 1} 项受保护凭据/敏感标记")
+
+
+def _assert_exit_zero(proc: subprocess.CompletedProcess, step_label: str) -> None:
+    __tracebackhide__ = True
+    if proc.returncode != 0:
+        pytest.fail(f"SUBPROCESS_EXIT_NONZERO: {step_label} 失败（exit_code={proc.returncode}）")
+
+
+def _assert_exit_nonzero(proc: subprocess.CompletedProcess, step_label: str) -> None:
+    __tracebackhide__ = True
+    if proc.returncode == 0:
+        pytest.fail(f"SUBPROCESS_EXIT_ZERO: {step_label} 预期拒绝但返回 0")
+
+
+def _assert_exit_code(
+    proc: subprocess.CompletedProcess, expected_code: int, step_label: str
+) -> None:
+    __tracebackhide__ = True
+    if proc.returncode != expected_code:
+        pytest.fail(
+            f"SUBPROCESS_EXIT_MISMATCH: {step_label} "
+            f"期望退出码={expected_code}，实际={proc.returncode}"
+        )
+
+
+def _parse_json_stdout(
+    proc: subprocess.CompletedProcess, step_label: str, *, last_line: bool = False
+) -> dict:
+    __tracebackhide__ = True
+    raw = (proc.stdout or "").strip()
+    if last_line:
+        lines = raw.splitlines()
+        raw = lines[-1] if lines else ""
+    parsed: object = None
+    ok = False
+    try:
+        parsed = json.loads(raw)
+        ok = True
+    except Exception:
+        ok = False
+    if not ok:
+        pytest.fail(f"SUBPROCESS_JSON_INVALID: {step_label} 输出不是合法 JSON")
+    if not isinstance(parsed, dict):
+        pytest.fail(f"SUBPROCESS_JSON_INVALID: {step_label} JSON 顶层结构非对象")
+    return parsed
 
 
 @contextmanager
@@ -96,7 +148,7 @@ def _ephemeral_pg_container():
         check=False,
     )
     if run_res.returncode != 0:
-        pytest.fail(f"无法启动隔离 PostgreSQL 测试容器: {run_res.stderr or run_res.stdout}")
+        pytest.fail("CONTAINER_START_FAILED: 无法启动隔离 PostgreSQL 测试容器")
 
     try:
         port_res = subprocess.run(
@@ -212,21 +264,22 @@ def test_b1_pg01_empty_pg_migrate_and_pilot_boot_and_idempotency(tmp_path):
 
         # 1. Unmigrated pilot startup MUST fail with zero business tables created.
         pre_boot = _run_clean_python(iso_cwd, ["-c", _boot_script()], pilot_env)
-        assert pre_boot.returncode != 0
-        _assert_no_secret_leak(pre_boot, pg_url, pw)
+        _assert_no_secret_leak(pre_boot, pg_url, pw, secret_key)
+        _assert_exit_nonzero(pre_boot, "pg01_pre_boot")
 
         chk_before = _run_clean_python(
             iso_cwd, [str(ROOT / "scripts/check_schema.py"), "--json"], base_env
         )
-        assert chk_before.returncode == 1
         _assert_no_secret_leak(chk_before, pg_url, pw)
-        assert json.loads(chk_before.stdout)["table_count"] == 0
+        _assert_exit_code(chk_before, 1, "pg01_check_schema_before")
+        chk_before_json = _parse_json_stdout(chk_before, "pg01_check_schema_before")
+        assert chk_before_json["table_count"] == 0
 
         # 2. Run standalone migrate.py (using clean DATABASE_URL, no .env).
         mig1 = _run_clean_python(iso_cwd, [str(ROOT / "scripts/migrate.py")], base_env)
-        assert mig1.returncode == 0, mig1.stdout + mig1.stderr
         _assert_no_secret_leak(mig1, pg_url, pw)
-        mig1_json = json.loads(mig1.stdout)
+        _assert_exit_zero(mig1, "pg01_initial_migrate")
+        mig1_json = _parse_json_stdout(mig1, "pg01_initial_migrate")
         assert mig1_json["action"] == "upgraded"
         assert mig1_json["schema"]["ok"] is True
 
@@ -234,9 +287,9 @@ def test_b1_pg01_empty_pg_migrate_and_pilot_boot_and_idempotency(tmp_path):
         chk_after = _run_clean_python(
             iso_cwd, [str(ROOT / "scripts/check_schema.py"), "--json"], base_env
         )
-        assert chk_after.returncode == 0, chk_after.stdout + chk_after.stderr
         _assert_no_secret_leak(chk_after, pg_url, pw)
-        chk_json = json.loads(chk_after.stdout)
+        _assert_exit_zero(chk_after, "pg01_check_schema_after")
+        chk_json = _parse_json_stdout(chk_after, "pg01_check_schema_after")
         assert chk_json["ok"] is True
         assert chk_json["dialect"] == "postgresql"
         assert chk_json["table_count"] == 18
@@ -373,9 +426,9 @@ def test_b1_pg01_empty_pg_migrate_and_pilot_boot_and_idempotency(tmp_path):
 
         # 5. Pilot boot & synthetic session write/read in isolated child process.
         ok_boot = _run_clean_python(iso_cwd, ["-c", _boot_script()], pilot_env)
-        assert ok_boot.returncode == 0, ok_boot.stdout + ok_boot.stderr
-        _assert_no_secret_leak(ok_boot, pg_url, pw)
-        created = json.loads(ok_boot.stdout.strip().splitlines()[-1])
+        _assert_no_secret_leak(ok_boot, pg_url, pw, secret_key)
+        _assert_exit_zero(ok_boot, "pg01_pilot_boot")
+        created = _parse_json_stdout(ok_boot, "pg01_pilot_boot", last_line=True)
         assert created["db"] == pg["db_name"]
 
         async def _verify_rows() -> tuple[int, int, str]:
@@ -403,9 +456,10 @@ def test_b1_pg01_empty_pg_migrate_and_pilot_boot_and_idempotency(tmp_path):
 
         # 6. Idempotent repeat migration MUST keep version and synthetic rows unchanged.
         mig2 = _run_clean_python(iso_cwd, [str(ROOT / "scripts/migrate.py")], base_env)
-        assert mig2.returncode == 0, mig2.stdout + mig2.stderr
         _assert_no_secret_leak(mig2, pg_url, pw)
-        assert json.loads(mig2.stdout)["action"] == "already_at_head"
+        _assert_exit_zero(mig2, "pg01_repeat_migrate")
+        mig2_json = _parse_json_stdout(mig2, "pg01_repeat_migrate")
+        assert mig2_json["action"] == "already_at_head"
         assert asyncio.run(_verify_rows()) == (1, 1, "合成PG测试消息")
 
 
@@ -425,7 +479,8 @@ def test_b1_pg01_wrong_revision_blocks_pilot_and_production_without_mutation(tmp
         mig_ok = _run_clean_python(
             iso_cwd, [str(ROOT / "scripts/migrate.py")], base_env
         )
-        assert mig_ok.returncode == 0
+        _assert_no_secret_leak(mig_ok, pg_url, pw, secret_key)
+        _assert_exit_zero(mig_ok, "pg01_wrong_rev_migrate")
 
         import asyncio
 
@@ -469,8 +524,8 @@ def test_b1_pg01_wrong_revision_blocks_pilot_and_production_without_mutation(tmp
                 "AUTOMATIC_BACKUP_ENABLED": "false",
             }
             boot = _run_clean_python(iso_cwd, ["-c", _boot_script()], run_env)
-            assert boot.returncode != 0
-            _assert_no_secret_leak(boot, pg_url, pw)
+            _assert_no_secret_leak(boot, pg_url, pw, secret_key)
+            _assert_exit_nonzero(boot, f"pg01_wrong_rev_{app_env}_boot")
 
         assert asyncio.run(_read_rev_and_count()) == ("9999_invalid_rev", 0)
 
@@ -488,7 +543,8 @@ def test_b1_pg01_least_privilege_runtime_role_boundary(tmp_path):
             "EMBEDDING_DIMENSION": "384",
         }
         mig = _run_clean_python(iso_cwd, [str(ROOT / "scripts/migrate.py")], mig_env)
-        assert mig.returncode == 0, mig.stdout + mig.stderr
+        _assert_no_secret_leak(mig, mig_url, pg["password"])
+        _assert_exit_zero(mig, "pg01_least_priv_migrate")
 
         runtime_user = f"rt_{secrets.token_hex(4)}"
         runtime_pw = f"Rt_{secrets.token_hex(8)}"
@@ -543,8 +599,8 @@ def test_b1_pg01_least_privilege_runtime_role_boundary(tmp_path):
             "AUTOMATIC_BACKUP_ENABLED": "false",
         }
         rt_boot = _run_clean_python(iso_cwd, ["-c", _boot_script()], rt_env)
-        assert rt_boot.returncode == 0, rt_boot.stdout + rt_boot.stderr
         _assert_no_secret_leak(rt_boot, rt_url, runtime_pw)
+        _assert_exit_zero(rt_boot, "pg01_least_priv_pilot_boot")
 
         async def _verify_runtime_cannot_ddl() -> None:
             eng = create_async_engine(rt_url)
