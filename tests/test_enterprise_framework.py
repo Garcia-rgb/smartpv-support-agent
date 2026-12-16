@@ -3,10 +3,13 @@ import sqlite3
 import zipfile
 from pathlib import Path
 
+import httpx
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from support_agent.config import Settings, get_settings, validate_runtime_settings
+from support_agent.db import Base, get_db
 from support_agent.main import app
 from support_agent.models import AuditLog, UserAccount
 from support_agent.services.auth import hash_password
@@ -16,9 +19,13 @@ from support_agent.services.rag import RAGService
 
 
 async def login(client, db, tmp_path, role="admin"):
-    settings = Settings(auth_enabled=True, confirmation_secret="test-secret",
-                        database_url=str(db.bind.url), backup_dir=str(tmp_path / "backups"),
-                        knowledge_base_dir=str(tmp_path / "sources"))
+    settings = Settings(
+        auth_enabled=True,
+        confirmation_secret="test-secret",
+        database_url=db.bind.url.render_as_string(hide_password=False),
+        backup_dir=str(tmp_path / "backups"),
+        knowledge_base_dir=str(tmp_path / "sources"),
+    )
     app.dependency_overrides[get_settings] = lambda: settings
     user = UserAccount(username=role, role=role, password_hash=hash_password("password123"))
     db.add(user)
@@ -62,26 +69,45 @@ async def test_user_cannot_access_operations_even_with_direct_requests(
                               json={"enabled": False})).status_code == 403
 
 
-async def test_backup_api_and_restore_preserve_data_and_revoke_old_logins(
-    client, db_session, tmp_path,
-):
-    headers, settings = await login(client, db_session, tmp_path)
-    sources = Path(settings.knowledge_base_dir)
-    sources.mkdir()
-    (sources / "课程.txt").write_text("设备课程原文", encoding="utf-8")
-    created = await client.post("/admin/backups", headers=headers)
-    assert created.status_code == 201
-    name = created.json()["name"]
-    assert (await client.get("/admin/backups/" + name)).status_code == 200
-    assert (await client.get("/admin/backups/not-a-backup.zip")).status_code == 404
-    target = tmp_path / "restored"
-    db_path = restore_backup(Path(settings.backup_dir) / name, target)
-    assert (target / "knowledge_base/课程.txt").read_text(encoding="utf-8") == "设备课程原文"
-    with sqlite3.connect(db_path) as db:
-        assert db.execute("SELECT COUNT(*) FROM user_accounts").fetchone()[0] == 1
-        assert db.execute("SELECT COUNT(*) FROM login_sessions").fetchone()[0] == 0
-    with pytest.raises(BackupError, match="已存在"):
-        restore_backup(Path(settings.backup_dir) / name, target)
+async def test_backup_api_and_restore_preserve_data_and_revoke_old_logins(tmp_path):
+    """历史 SQLite 在线备份与 ZIP 还原兼容路径（保留独立 SQLite 实例验证）。"""
+    db_file = tmp_path / "legacy_backup.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    previous = dict(app.dependency_overrides)
+    try:
+        async with factory() as db_session:
+            async def override_db():
+                yield db_session
+
+            app.dependency_overrides[get_db] = override_db
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                headers, settings = await login(client, db_session, tmp_path)
+                sources = Path(settings.knowledge_base_dir)
+                sources.mkdir()
+                (sources / "课程.txt").write_text("设备课程原文", encoding="utf-8")
+                created = await client.post("/admin/backups", headers=headers)
+                assert created.status_code == 201
+                name = created.json()["name"]
+                assert (await client.get("/admin/backups/" + name)).status_code == 200
+                assert (await client.get("/admin/backups/not-a-backup.zip")).status_code == 404
+                target = tmp_path / "restored"
+                db_path = restore_backup(Path(settings.backup_dir) / name, target)
+                assert (
+                    target / "knowledge_base/课程.txt"
+                ).read_text(encoding="utf-8") == "设备课程原文"
+                with sqlite3.connect(db_path) as db:
+                    assert db.execute("SELECT COUNT(*) FROM user_accounts").fetchone()[0] == 1
+                    assert db.execute("SELECT COUNT(*) FROM login_sessions").fetchone()[0] == 0
+                with pytest.raises(BackupError, match="已存在"):
+                    restore_backup(Path(settings.backup_dir) / name, target)
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous)
+        await engine.dispose()
 
 
 def test_production_requires_authentication_and_unique_secret():

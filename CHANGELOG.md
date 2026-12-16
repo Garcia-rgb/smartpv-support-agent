@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+[PG04-A R1 独立验收通过](docs/tier2_p0b_pg04_a_review_codex.md)。共享业务测试使用隔离 PostgreSQL。应用默认后端与版本保持不变。
+
+### 2026-12-16 · 第二梯队 B1-PG04-A-R1（失败脱敏、启动清理异常链与全字段隔离）
+- **失败报告脱敏句柄**：在 `tests/pg_test_support.py` 将 `PgTestCluster.password` 设为 `repr=False` 并新增 `PgTestDatabase`（`__repr__` 与 `__str__` 不输出明文口令，仅在真正建连点通过 `render_url()` 获取连接串，新增基于 `hmac.compare_digest` 的 `matches_url` / `matches_settings` / `matches_session`），更新 `tests/conftest.py`、`tests/test_cache.py` 与 `tests/test_pg_b1_pg04_a.py`，实测两组预期失败的默认 pytest 输出均未出现合成口令或明文连接串。
+- **启动失败清理异常链与全字段配置隔离**：`PgTestCluster.start()` 在容器启动异常时校验 `cleanup()` 结果及自身异常，未核实或清理异常时抛出 `PgCleanupVerificationError` 并保留 `original_error`、`cleanup_error`、`report` 与 `__cause__`；`tests/conftest.py` 新增 `_collect_settings_env_names()` 动态推导 `Settings` / `TuningParameters` 全部字段与凭据环境变量并在导入前和 `hermetic_settings` 中按大小写无关清除（保留 Docker 与非配置环境变量及用例显式覆盖）；R1 全量回归 `511 passed, 2 skipped`（退出码 `0`，耗时 `735.89s`，日志存 `.pytest-runs/pg04_a_r1_full.log`），全仓 Ruff `All checks passed!`，宿主机零容器残留，详见 [B1-PG04-A 交付报告](docs/tier2_p0b_pg04_a_report.md#6-pg04-a-r1-集中返修记录2026-12-16)。
+
+### 2026-12-16 · 第二梯队 B1-PG04-A（PostgreSQL 统一测试环境）
+- **测试导入隔离与缺 Docker 失败门禁**：在 `tests/conftest.py` 顶部导入 `support_agent.db` / `main` 前即禁用 `.env`（`Settings.model_config["env_file"] = None`）、清除外部 `DATABASE_URL` 等环境变量并重置 `get_settings` 缓存；确保 `pytest --collect-only` 与纯单元测试不触发 Docker，而数据库测试在缺少 Docker 时明确失败，不静默跳过或回退 SQLite。
+- **隔离 PG16 + pgvector 集群与真实迁移模板库**：新增 `tests/pg_test_support.py`（`PgTestCluster`）并接入共享夹具，每测试进程启动 1 个随机凭据/回环端口/唯一 `smartpv.test_run_id` 标签的 `pgvector/pgvector:pg16` 容器，基于 `template0` 运行真实 `upgrade_database(..., target="head")` 与 `inspect_schema` 校验初始化模板库（不使用 `create_all`），为每条用例克隆独立测试库并于结束/异常退出时核验删除库、容器及挂载清单匿名卷；新增 `tests/test_pg_b1_pg04_a.py` 覆盖配置隔离、HTTP 中文写入与独立会话回读、用例顺序无关隔离、异常清理及清理查询失败保留原始故障反例。
+- **业务测试梳理与验证结果**：迁移共享 `db_session`/`client` 夹具测试至 PG16，保留并局部隔离历史 SQLite 备份、无时区时间戳与桌面兼容路径，修正 `tests/test_semantic.py` 向量桩维度为 `384` 以匹配真实 `vector(384)` 列，同步更新 `.github/workflows/ci.yml`、`README.md` 与 `docs/deployment.md`；定稿后全量 Python 回归 `503 passed, 2 skipped`（退出码 `0`，耗时 `746.56s`，日志存 `.pytest-runs/pg04_a_full.log`），全仓 Ruff `All checks passed!`（退出码 `0`），宿主机无残留测试容器，详见 [B1-PG04-A 交付报告](docs/tier2_p0b_pg04_a_report.md)。
+
 ## [1.20.0] - 2026-12-16
 
 [PG03-R2 独立验收通过](docs/tier2_p0b_pg03_review_codex.md)。新增合成数据隔离恢复演练。容器核对标签，匿名卷按挂载名称核实。下方为历次交付记录，未切换默认后端。

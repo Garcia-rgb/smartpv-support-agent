@@ -2,7 +2,9 @@
 
 2026-12-16 · v1.20.0 / c42a0d7 · [协作方式](agent_workflow.md) · [阶段计划](tier2_implementation_v2.md) · [PG03 验收](tier2_p0b_pg03_review_codex.md)
 
-## 给 Gemini 的执行提示词
+[PG04-A R1 已验收](tier2_p0b_pg04_a_review_codex.md)。当前只执行末节 PG04-B1。
+
+## PG04-A 历史任务
 
 请在 SmartPV 仓库 main 只实现 PG04-A（AFK），读完本卡及上方三份资料再动手。目标是让开发者运行共享数据库测试时使用独立 PostgreSQL 16 + pgvector，在本机存在项目配置时仍能安全、可重复地验证应用请求。PG01 已验证迁移启动，PG02 已验证漂移检查，PG03 已验证合成数据恢复。沿用已有隔离经验，不引入新的服务依赖。
 
@@ -25,3 +27,11 @@ tests/conftest.py 在 hermetic_settings 运行前导入应用，db_session 使�
 
 - PG04-B 统一开发与部署入口。src/support_agent/config.py、.env.example 与 Dockerfile 仍默认 SQLite，docker-compose.yml 已指定 PostgreSQL。建议显式配置 PostgreSQL，缺配置时启动给出脱敏提示，保留离线帮助与版本命令。先核实桌面、CLI、历史备份入口的兼容影响，涉及用户数据或启动方式的选择单独确认。
 - PG04 收尾验证源码及 Compose 的空库迁移、重复启动、漂移拒绝与业务回读。回退使用原版本及独立旧配置，禁止自动搬迁或改写旧库。再评估 PG05 打包，B1 通过后才进入 B2。
+
+## PG04-B1 给 Gemini 的执行提示词
+
+AFK，基于已验收 PG04-A。先读 [协作流程](agent_workflow.md) 和本卡。只做开发与部署入口切换前的 doctor 数据库诊断脱敏。当前 src/support_agent/cli.py 的 _database_row 在成功和异常路径拼接完整地址，创建引擎也在异常处理外。切换至含凭据的 PostgreSQL 配置前先处理这一点。
+
+- 仅改数据库诊断实现、tests/test_cli.py 及直接相关测试、交付报告和 CHANGELOG Unreleased。保留 doctor、--strict 的现有退出语义及成功时的文档与片段统计。显示后端、检查结果、可操作建议及安全错误分类，省略连接串、用户名、口令、查询参数、原始异常和 SQL。创建引擎失败也要受控，已创建的引擎要释放。
+- 先红后绿。用合成配置与替身制造成功、地址解析失败、连接失败、查询失败、释放失败。检查真实命令路径的 stdout/stderr、退出码和统计，断言已到达对应分支且未回显合成标记。保留临时 SQLite 兼容测试。用 PG04-A 自建临时库补一次成功回读。不要读取开发机配置、连接外部服务或修改真实数据。
+- 只跑 CLI 相关回归与全仓 Ruff。交付 docs/tier2_p0b_pg04_b1_report.md，列出变更、红绿命令与退出码、清理、未验项、回退办法。回退仅撤销本卡修改。不提交、推送、部署或改版本。禁止切换默认后端、修改 0001、桌面、备份、Redis、打包。下一步 PG04-B2 再评审入口兼容与用户选择。

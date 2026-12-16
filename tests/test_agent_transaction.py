@@ -13,7 +13,7 @@ async def test_respond_rolls_back_when_commit_fails(db_session: AsyncSession) ->
     agent = SupportAgent(
         db_session,
         Settings(
-            database_url="sqlite+aiosqlite:///unused.db",
+            database_url=db_session.bind.url.render_as_string(hide_password=False),
             confirmation_secret="test-secret",
         ),
     )

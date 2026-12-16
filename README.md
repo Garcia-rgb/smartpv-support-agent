@@ -15,7 +15,7 @@ Windows 桌面客户端使用独立窗口，左侧历史对话、右侧聊天；
 
 - **数据库检查**　发现额外唯一索引、唯一约束、意外的服务端默认值及部分索引时，拒绝不匹配的升级、纳管或启动。保留对象和差异类别，隐藏默认表达式及索引过滤条件原文。
 - **测试诊断**　验证实际调用处的异常退出、非法 JSON 和合成敏感标记，不在失败报告中直接展开子进程输出。详见 [PG02 最终验收](docs/tier2_p0b_pg02_final_review_codex.md)。
-- **隔离恢复**　运行 `python scripts/pg_restore_drill.py --json`，用一次性 PostgreSQL 16 容器验证合成数据恢复、应用回读、中途回滚及清理。见[运行条件](docs/deployment.md#隔离备份与恢复演练)和[独立验收](docs/tier2_p0b_pg03_review_codex.md)。默认数据库仍为 SQLite，下一步推进 [PG04](docs/tier2_p0b_pg04.md)。
+- **隔离恢复**　运行 `python scripts/pg_restore_drill.py --json`，用一次性 PostgreSQL 16 容器验证合成数据恢复、应用回读、中途回滚及清理。见[运行条件](docs/deployment.md#隔离备份与恢复演练)和[独立验收](docs/tier2_p0b_pg03_review_codex.md)。默认数据库仍为 SQLite，[PG04-A 测试环境已验收](docs/tier2_p0b_pg04_a_review_codex.md)，下一步推进 [PG04-B](docs/tier2_p0b_pg04.md)。
 
 ### v1.19.0 引入的功能
 
@@ -188,7 +188,7 @@ admin 可在管理中心创建和下载 SQLite 在线快照与资料备份。恢
 
 ## 开发与检查
 
-完整 pytest 包含真实 PostgreSQL 集成测试，需要本机 Docker 引擎和 pgvector/pgvector:pg16 镜像。请在未配置业务连接、外部模型和 TEST_POSTGRES_URL 的隔离环境执行。验证 PG01 和 PG02 时运行 `python -m pytest tests/test_pg_b1_pg01.py tests/test_pg_b1_pg02.py -q`。没有 Docker 时可用 `--ignore=tests/test_pg_b1_pg01.py --ignore=tests/test_pg_b1_pg02.py` 做部分回归，并注明缺少 PG01 和 PG02 结果。
+共享数据库业务测试已统一在临时隔离 PostgreSQL 16 + `pgvector` 容器上执行（见 `tests/conftest.py` 与 `tests/pg_test_support.py`），测试收集与导入阶段不读取本机 `.env` 或外部 `DATABASE_URL`。执行数据库测试需要本机 Docker 引擎与 `pgvector/pgvector:pg16` 镜像就绪，缺少 Docker 会明确失败而非静默回退 SQLite。纯单元测试在无 Docker 环境下仍可直接运行；验证 PG01、PG02 或 PG04-A 时也可定向运行对应测试文件。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e ".[dev,quiz]"

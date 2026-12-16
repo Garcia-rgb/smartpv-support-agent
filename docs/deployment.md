@@ -59,7 +59,7 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 ### 复现空库验证
 
-在干净的开发环境安装开发依赖并启动本机 Docker。运行 `python -m pytest -q tests/test_pg_b1_pg01.py tests/test_pg_b1_pg02.py`。测试会自行启动和移除临时容器，不需要指定业务库或 TEST_POSTGRES_URL。没有 Docker 时此项会失败。详见 [PG01 复验](tier2_p0b_pg01_review_codex.md)。
+在干净的开发环境安装开发依赖并启动本机 Docker（确认 `pgvector/pgvector:pg16` 可用）。运行 `python -m pytest -q` 时，共享数据库测试夹具会自动启动本轮唯一的隔离 PostgreSQL 16 + pgvector 容器、用真实 Alembic 迁移初始化模板库，并为每条用例克隆独立测试库；运行 `python -m pytest -q tests/test_pg_b1_pg01.py tests/test_pg_b1_pg02.py` 也会各自使用一次性隔离容器。测试不会读取本机 `.env`、真实业务库或 `TEST_POSTGRES_URL`，缺少 Docker 时数据库测试会明确失败。详见 [PG01 复验](tier2_p0b_pg01_review_codex.md)。
 
 ### 首次初始化独立空库
 

@@ -76,7 +76,9 @@ async def test_history_image_access_is_bound_to_account(client, db_session):
     db_session.add(image)
     await db_session.commit()
     app.dependency_overrides[get_settings] = lambda: Settings(
-        auth_enabled=True, confirmation_secret="test-secret"
+        database_url=db_session.bind.url.render_as_string(hide_password=False),
+        auth_enabled=True,
+        confirmation_secret="test-secret",
     )
     path = "/message-images/" + image.id
     assert (await client.get(path)).status_code == 401

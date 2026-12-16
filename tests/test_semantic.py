@@ -170,13 +170,17 @@ async def test_ingest_records_backend_signature(db_session: AsyncSession) -> Non
 
 async def test_ingested_vectors_come_from_the_backend(db_session: AsyncSession) -> None:
     """入库必须用注入的后端，而不是写死哈希向量。"""
-    rag = RAGService(db_session, backend=_ConstantBackend(16))
+    dim = EMBEDDING_DIMENSIONS["hash"]
+    rag = RAGService(db_session, backend=_ConstantBackend(dim))
     document, _, _ = await rag.ingest("tiny.md", "text/markdown", "合母电压。"[:8].encode())
     chunk = await db_session.scalar(
         select(DocumentChunk).where(DocumentChunk.document_id == document.id)
     )
     assert chunk is not None
-    assert len(chunk.embedding) == 16
+    assert chunk.chunk_metadata["embedding_signature"] == f"constant:{dim}"
+    assert len(chunk.embedding) == dim
+    assert float(chunk.embedding[0]) == pytest.approx(1.0)
+    assert all(float(v) == pytest.approx(0.0) for v in chunk.embedding[1:])
 
 
 def test_local_embedding_still_available_for_compatibility() -> None:

@@ -20,7 +20,6 @@ from support_agent.services.llm import AssistantTurn, LLMError, ToolCallRequest
 
 def settings(**overrides: Any) -> Settings:
     base: dict[str, Any] = {
-        "database_url": "sqlite+aiosqlite:///unused.db",
         "confirmation_secret": "test-secret",
     }
     return Settings(**{**base, **overrides})

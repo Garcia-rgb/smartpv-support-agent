@@ -28,7 +28,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -e ".[dev]"
-      # 测试不读 .env（见 tests/conftest.py），所以本机填了真实密钥也不会改变这里的结果。
+      # 共享数据库测试使用隔离 PostgreSQL 16 + pgvector 容器（见 tests/conftest.py），提前拉取镜像避免首次启动超时。
+      - run: docker pull pgvector/pgvector:pg16
+      # 测试不读 .env 和外部环境变量（见 tests/conftest.py），所以本机填了真实密钥也不会改变这里的结果。
       - run: pytest --cov=support_agent --cov-report=term-missing
       - if: matrix.python-version == '3.12'
         run: python scripts/run_acceptance.py --output acceptance-report.json

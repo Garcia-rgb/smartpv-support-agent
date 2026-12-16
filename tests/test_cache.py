@@ -464,10 +464,12 @@ async def test_cached_hits_are_filtered_by_current_metadata(db_session: AsyncSes
 
 
 @pytest_asyncio.fixture
-async def limited_client(db_session: AsyncSession) -> AsyncIterator[httpx.AsyncClient]:
+async def limited_client(
+    db_session: AsyncSession, pg_test_db_url
+) -> AsyncIterator[httpx.AsyncClient]:
     """限额调到 2 的客户端，用来验证 429 分支。"""
     settings = Settings(
-        database_url="sqlite+aiosqlite:///unused.db",
+        database_url=pg_test_db_url.render_url(),
         confirmation_secret="test-secret",
         rate_limit_requests=2,
         rate_limit_window_seconds=60,
@@ -477,14 +479,18 @@ async def limited_client(db_session: AsyncSession) -> AsyncIterator[httpx.AsyncC
     async def override_db():
         yield db_session
 
+    previous = dict(app.dependency_overrides)
     app.dependency_overrides[get_db] = override_db
     app.dependency_overrides[get_settings] = lambda: settings
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as test_client:
-        yield test_client
-    app.dependency_overrides.clear()
-    reset_store()
-    get_settings.cache_clear()
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous)
+        reset_store()
+        get_settings.cache_clear()
 
 
 async def test_chat_returns_429_after_limit(limited_client: httpx.AsyncClient) -> None:
