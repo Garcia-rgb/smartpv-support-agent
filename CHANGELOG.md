@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-16
+
+开发分支版本，包含流式会话、检索与任务评测、Alembic 基线和一次性 PostgreSQL 集成测试。下列阶段记录保留交付当时的状态。当前结论以 [PG01 独立复验](docs/tier2_p0b_pg01_review_codex.md) 为准。PG01 通过，B1 仍在进行。默认数据库尚未切换，不包含生产迁移或上线。
+
+- 修正 README 的任务评测参数与迁移检查命令、部署手册的建表和恢复说明。修复测试导入分组，忽略本地真实业务题集。
+
 ### 2026-12-15 · 第二梯队 B1-PG01（真实隔离 PostgreSQL 16 + pgvector 空库迁移与试点启动验证）
 - **一次性容器集成测试**：新增 `tests/test_pg_b1_pg01.py`，使用 `pgvector/pgvector:pg16`（`sha256:ccc6e83d...`、`PostgreSQL 16.15`、`vector 0.8.6`）一次性随机凭据容器，不继承 `.env`/`DATABASE_URL`/`TEST_POSTGRES_URL` 且不挂载卷与 `init.sql`。
 - **实测验证范围**：在隔离空库下验证未迁移拒绝 `pilot` 启动（零业务表）、`scripts/migrate.py` 建齐 18 张表与 `vector(384)` / 15 个外键（含 2 处 `ON DELETE CASCADE`）/ 唯一约束 / 18 个 `ix_*` 索引 / `TIMESTAMPTZ`、`scripts/check_schema.py --json` 返回 `ok=true`、`pilot` 启动读写合成会话、重复升级幂等、`alembic_version` 篡改阻断 `pilot`/`production` 启动、最小运行角色权限边界（禁止 DDL）、输出不含连接串/密码及容器零残留。

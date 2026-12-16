@@ -3,49 +3,30 @@
 [README](../README.md) 讲的是「怎么在开发机上跑起来」，这份讲「怎么把它放到一台服务器上、怎么升级、怎么回滚」。
 内容全部对应仓库里实际存在的文件与命令，没有设想中的组件。
 
-## 三种运行形态
+## v1.19.0 适用范围
 
-| 形态 | 数据 | 缓存与限流 | 适用 |
-|---|---|---|---|
-| 本地演示（默认） | SQLite 文件 `support_agent.db` | 进程内实现 | 开发、演示、离线试用。零外部依赖 |
-| 单机生产 | PostgreSQL | Redis（**多 worker 时必须**） | 一台机器上的小规模部署 |
-| 容器编排 | PostgreSQL 容器（命名卷） | Redis 容器 | `docker compose up -d`，一条命令起全套 |
+| 场景 | 数据库 | 当前验证范围 |
+|---|---|---|
+| 本地开发 | 默认仍为 SQLite | 历史过渡路径，不能据此确认 PG 兼容 |
+| 源码试点 | PostgreSQL 16 + pgvector | 一次性空库、单 Worker 启动、合成消息读写 |
+| 正式部署 | 目标为 PostgreSQL + Redis | 等待备份恢复、打包与多 Worker 联测 |
 
-三种形态跑的是同一份代码，差异只在环境变量。判断当前落在哪一种，看 `/health` 就够了。
+## 安装和启动
 
-## 安装
-
-从 wheel 安装（`dist/` 里有构建产物，也可以从 CI 的 artifact 取）：
+使用与目标版本相同的源码检出目录。当前 wheel 和 Docker 构建清单没有完整收录根目录的迁移资源，尚不能单靠安装包执行本页流程。Compose 使用持久化卷，不能作为一次性验收环境。
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install smartpv_support_agent-1.10.3-py3-none-any.whl
+python -m pip install -e .
 ```
 
-装完先跑自检，把它当成部署门禁：
+先按下文配置环境和迁移数据库，再用受限运行账号执行自检并启动单进程。默认仅监听本机。接入代理前验证身份认证、密钥与日志脱敏。
 
 ```powershell
 smartpv-agent doctor --strict
+smartpv-agent serve --host 127.0.0.1 --port 8000
 ```
-
-`--strict` 会让**警告也算失败**。不加这个开关时只有 `FAIL` 才返回 1，因为「没配远程模型」是受支持的默认模式
-（退回本地规则模型），新克隆的仓库和 CI 都长这样。生产环境要求「一切配置就位」，所以用 `--strict`。
-
-## 启动
-
-```powershell
-smartpv-agent serve --host 0.0.0.0 --port 8000
-# 等价：uvicorn support_agent.main:app --host 0.0.0.0 --port 8000 --workers 4
-```
-
-**加 `--workers` 之前，先确认这三件事：**
-
-| 事项 | 不加处理的后果 |
-|---|---|
-| 配了 `REDIS_URL` | 限流按进程计数，4 个 worker 等于额度放大 4 倍；缓存命中率按进程分摊 |
-| 用 PostgreSQL | SQLite 在多进程写入时会锁库 |
-| `CONFIRMATION_SECRET` 是随机值 | 令牌可伪造（见下节） |
 
 ## 配置注入
 
@@ -55,9 +36,9 @@ smartpv-agent serve --host 0.0.0.0 --port 8000
 | 变量 | 生产取值 | 说明 |
 |---|---|---|
 | `CONFIRMATION_SECRET` | 随机值，≥32 字节 | **必改**。默认值 `development-only-secret` 只适合本地，泄漏等于令牌可伪造 |
-| `DATABASE_URL` | `postgresql+asyncpg://user:pass@host:5432/db` | 留空则用 SQLite |
+| `DATABASE_URL` | `postgresql+asyncpg://user:pass@host:5432/db` | 未配置时仍默认 SQLite，试点需显式配置 |
 | `REDIS_URL` | `redis://host:6379/0` | 多 worker 必配 |
-| `APP_ENV` | `production` | 只影响 `/health` 的显示，不改变行为 |
+| `APP_ENV` | `production` | 生产启用配置校验，试点和生产均禁止自动建表 |
 | `PRIVACY_ROUTING_ENABLED` | `true` | 普通/隐私资料分流；生产部署必须显式开启 |
 | `ALLOW_REMOTE_LLM` | 默认 `false` | 仅普通资料获准外发后设为 `true` |
 | `LOCAL_LLM_BASE_URL` / `LOCAL_LLM_MODEL` | 本机回环地址与模型名 | 保留的本地模型配置；当前隐私问答并不因此改走本地 |
@@ -76,41 +57,24 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 ## 数据库
 
-### SQLite 形态
+### 复现空库验证
 
-整个状态就是一个文件。备份 = 停服务后拷 `support_agent.db`。没有并发写入需求时这是最省事的形态。
+在干净的开发环境安装开发依赖并启动本机 Docker。运行 `python -m pytest -q tests/test_pg_b1_pg01.py`。测试会自行启动和移除临时容器，不需要指定业务库或 TEST_POSTGRES_URL。没有 Docker 时此项会失败。详见 [PG01 复验](tier2_p0b_pg01_review_codex.md)。
 
-### PostgreSQL 形态
+### 首次初始化独立空库
 
-`scripts/init.sql` 会建 `vector` 扩展（compose 通过 `docker-entrypoint-initdb.d` 挂载，只在**首次初始化数据卷**时执行）。
-
-表结构演进要单独说，因为这里有一个真实的坑：
-
-**这个项目没有引入 Alembic。** 建表靠 `Base.metadata.create_all`，而它的行为是**只补建缺失的表，不改已存在表的列名**。
-于是改过一次列名（`tickets.order_id` → `device_sn`）之后，SQLite 那边重建过库所以没事，
-PostgreSQL 的命名卷却一直停在旧结构——直到某次创建工单才炸出 500：
-
-```
-asyncpg.exceptions.UndefinedColumnError: column "device_sn" of relation "tickets" does not exist
-```
-
-所以**部署前后各跑一次结构检查**，有漂移就中止发布：
+仅适用于已确认的空白试点库。用进程环境变量 DATABASE_URL 注入迁移账号连接，使用 postgresql+asyncpg 驱动，避免将口令写入命令行和版本库。确认目标主机、端口、库名和扩展权限。将 EMBEDDING_BACKEND 和 EMBEDDING_DIMENSION 同时传给迁移进程和服务。已验组合为 hash 与 384。
 
 ```powershell
-python scripts/check_schema.py              # 逐表对比代码定义与库里实际列，有漂移退出 1
-
-# 容器内
-docker compose exec -T api python - < scripts/check_schema.py
+python scripts/migrate.py
+if ($LASTEXITCODE -ne 0) { throw "迁移失败，停止启动" }
+python scripts/check_schema.py --json
+if ($LASTEXITCODE -ne 0) { throw "结构校验失败，停止启动" }
 ```
 
-脚本会列出差异并给出候选的改名语句。该表为空时修起来最安全：
+预期版本为 0001_initial_schema，18 张业务表，ok 为 true。切换至独立运行账号，仅授予模式使用权、所需业务表读写和 alembic_version 读取权限。重跑结构检查后启动服务。版本错误时检查迁移历史，禁止靠手改版本号绕过检查。
 
-```sql
-ALTER TABLE tickets RENAME COLUMN order_id TO device_sn;
-```
-
-> 如果将来真的要频繁演进表结构，正确的方向是引入迁移工具（Alembic）而不是继续手工 `ALTER`。
-> 当前规模下手工处理 + 自动检查是刻意选的轻量方案。
+已有数据的库不适用上述空库流程。额外唯一约束与数据库默认值的漂移检查仍待补齐，不能单凭 ok 自动纳管旧库。不要对历史 SQLite 文件执行原地迁移。
 
 ## 语料
 
@@ -127,7 +91,7 @@ python scripts/ingest_document.py --file "<文件>" --dry-run   # 先预览章�
 容器模式是从宿主机把语料导进映射出来的端口：
 
 ```powershell
-$env:DATABASE_URL="postgresql+asyncpg://agent:agent@127.0.0.1:5433/agent"
+# 从受控环境注入指向目标库的 DATABASE_URL，核实实例后再执行重建
 python scripts/ingest_smartpv.py --source "<资料目录>" --reset
 ```
 
@@ -202,16 +166,6 @@ curl -f http://127.0.0.1:8000/health
 
 ## 升级与回滚
 
-升级：
+已有数据的升级尚未通过本版本验收。先记录应用提交、数据库版本和向量维度。安排停写窗口并用 pg_dump 备份 PostgreSQL，在独立空库完成 pg_restore 演练，核对消息、关联、时间及附件哈希。SQLite 历史数据须保留一致快照，WAL 模式下单独复制主文件可能遗漏已提交的数据。
 
-1. 备份数据库（SQLite 拷文件；PostgreSQL 用 `pg_dump`）
-2. 装新版本：`pip install --force-reinstall <新 wheel>`，或 `docker compose up --build -d`
-3. `python scripts/check_schema.py` 确认结构一致
-4. `curl /health` 核对 `version` 与向量后端
-5. 冒烟一条知识问答
-
-回滚：
-
-1. 装回旧版本 wheel（版本号从升级前的 `/health` 输出里取，不要凭记忆）
-2. 升级期间若做过 `ALTER`，要反向 `ALTER` 或还原备份
-3. Redis 不需要处理，`FLUSHALL` 即可——缓存按设计就是可丢的，服务不依赖它
+演练通过后才制定实际切换计划。升级失败时停止写入，核对旧应用和数据库版本兼容性，再恢复匹配的应用与已验证的数据副本。保留失败现场与原备份。共享 Redis 不得整库清空。

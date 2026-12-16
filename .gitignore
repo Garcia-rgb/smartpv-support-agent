@@ -31,3 +31,6 @@ build/
 /recovery/
 /本地文档/
 .desktop/
+
+# 仅供本地评测的真实业务问题
+/tests/fixtures/real_benchmark_68.json

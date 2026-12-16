@@ -1,6 +1,6 @@
 # 光伏电站技术支持 Agent
 
-[![version](https://img.shields.io/badge/version-1.18.0-blue)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-1.19.0-blue)](CHANGELOG.md)
 [![python](https://img.shields.io/badge/python-3.11%2B-3776ab)](pyproject.toml)
 [![license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
@@ -9,19 +9,19 @@
 
 Windows 桌面客户端使用独立窗口，左侧历史对话、右侧聊天；管理功能在遮罩窗口内打开。新建会话立即保存到数据库。
 
-当前版本 **v1.18.0**，提供 Windows 本机桌面客户端、AutoDL 隐私分流与逐文档授权、对话式数采 E 配置改包、自动备份与恢复校验、离线回答验收和离线安装/升级/回退。适合小范围试用，回答质量与协议解析仍需结合实际资料和现场结果验收。部署步骤见 [本机运行与验收](docs/local_operations.md) 与 [生产试点手册](docs/production_pilot.md)。
+当前开发分支版本 **v1.19.0**，提供 Windows 本机桌面客户端、AutoDL 隐私分流与逐文档授权、对话式数采 E 配置改包、自动备份与恢复校验、离线回答验收和离线安装/升级/回退。适合小范围试用，回答质量与协议解析仍需结合实际资料和现场结果验收。部署步骤见 [本机运行与验收](docs/local_operations.md) 与 [生产试点手册](docs/production_pilot.md)。
 
-### 开发分支阶段进展（Unreleased）
+### v1.19.0 的主要变化
 
-当前 `snapshot/gemini-2026-12-11` 分支在 `v1.18.0` 正式基线之后新增并落地了以下阶段成果（`CHANGELOG.md` 保持 `[Unreleased]`）：
+- **对话与检索**　支持 SSE 流式回答、工具执行进度及数采 E 改包 ZIP 交付。新增可选 OpenTelemetry 追踪和本地 ONNX 精排。
+- **任务评测**　分别评估检索、离线回答与应用端到端行为。12 项业务任务中 4 项已实现并通过，8 项待实现。T11 已拒绝十倍数值错误，异常单位后缀仍待修复。
+- **数据库迁移**　Alembic 管理 18 张业务表。试点与生产启动只校验版本和结构。隔离 PostgreSQL 16 + pgvector 已验证空库升级、重复升级、受限角色读写及错误版本拦截。详见 [PG01 独立复验](docs/tier2_p0b_pg01_review_codex.md)。
 
-- **第一梯队能力与系统优化**：新增 SSE 流式聊天与处理步骤反馈（兼容数采 E 改包 ZIP 交付）、OpenTelemetry 追踪（[docker-compose.observability.yml](docker-compose.observability.yml)）、可选本地 ONNX 精排与受控重搜（默认关闭）、统一技能与意图路由、清理已取消工单业务的废弃逻辑及 RAG 检索缓存优化。
-- **第二梯队 P0-A 评测与门禁体系**：拆分 `retrieval_only`、`offline_agent` 与 `application_e2e` 三模式离线评测；建立 12 项多步业务任务评测（`T01`–`T12`，当前已实现子集 4/4 通过，未开发能力明确标为 `not_implemented`），支持场景契约与 T11 `Decimal` 精确数值/单位校验及 CLI 门禁（`scripts/run_acceptance.py --task-eval`）。
-- **第二梯队 P0-B1 与 B1-PG01 数据库迁移基线**：引入 Alembic 管理 18 张业务表初始迁移（[0001_initial_schema.py](migrations/versions/0001_initial_schema.py)），新增 `scripts/migrate.py` 与 `scripts/check_schema.py`，将 `pilot`/`production` 启动与自动建表解耦；已完成一次性隔离 `PostgreSQL 16 + pgvector` 容器迁移、最小权限角色与启动实测（当前仍待 Codex 独立复验，且尚未切换既有本机 SQLite 业务库；后续开发、测试与生产架构将统一向 PostgreSQL 演进）。
+本机默认仍为 SQLite。统一 PostgreSQL 是后续目标。此版本没有迁移历史数据，尚未验收生产恢复流程。旧库请先阅读[数据库部署边界](docs/deployment.md#数据库)。
 
 图片可连续粘贴或多选上传，暂存预览后点击发送；最多6张，逐张本机识图整理后合并分析。发送失败保留草稿。
 
-对话文字与新上传图片保存在本机数据库，重开页面或服务后自动恢复当前账号上次打开的对话。历史列表可加载更早记录；已明确新建的空白对话不会自动切回旧会话。
+对话文字与新上传图片保存在服务端配置的数据库，重开页面或服务后自动恢复当前账号上次打开的对话。历史列表可加载更早记录；已明确新建的空白对话不会自动切回旧会话。
 
 ### 对话反馈与文件核对
 
@@ -174,7 +174,7 @@ PRIVACY_ROUTING_ENABLED=true
 - `.backups/`：管理员创建的备份。
 - `.logs/`：轮转运行日志。
 
-admin 可在管理中心创建和下载 SQLite 在线快照与资料备份。恢复工具会验证校验值、恢复到新目录并撤销旧登录会话。备份含内部资料和账号密码哈希，应妥善保存。当前没有自动创建定时备份任务。
+admin 可在管理中心创建和下载 SQLite 在线快照与资料备份。恢复工具会验证校验值、恢复到新目录并撤销旧登录会话。备份含内部资料和账号密码哈希，应妥善保存。自动备份任务目前仅适用于 SQLite，具体启用状态取决于配置。
 
 `/health` 查看服务状态，`/ready` 检查数据库就绪。Docker Compose 提供 PostgreSQL、Redis 和持久化目录配置，正式部署还需落实 HTTPS、独立密钥、备份策略及实际验收。本项目尚未完成企业服务器部署。
 
@@ -182,14 +182,15 @@ admin 可在管理中心创建和下载 SQLite 在线快照与资料备份。恢
 
 ## 开发与检查
 
+完整 pytest 包含真实 PostgreSQL 集成测试，需要本机 Docker 引擎和 pgvector/pgvector:pg16 镜像。请在未配置业务连接、外部模型和 TEST_POSTGRES_URL 的隔离环境执行。仅验证 PG01 时运行 `python -m pytest tests/test_pg_b1_pg01.py -q`。没有 Docker 时可用 `--ignore=tests/test_pg_b1_pg01.py` 做部分回归，并注明缺少 PG01 结果。
+
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e ".[dev,quiz]"
 .\.venv\Scripts\smartpv-agent.exe doctor
 .\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\ruff.exe check src tests
-.\.venv\Scripts\python.exe scripts/run_acceptance.py --task-eval --implemented-only-gate
-.\.venv\Scripts\python.exe scripts/migrate.py --check
-.\.venv\Scripts\python.exe scripts/check_schema.py --json
+.\.venv\Scripts\ruff.exe check --no-cache .
+.\.venv\Scripts\python.exe scripts/run_acceptance.py --task-eval tests/fixtures/tier2_task_eval.json --implemented-only-gate --min-task-success-rate 1
+.\.venv\Scripts\python.exe scripts/migrate.py --help
 ```
 
 历史性能、覆盖率和评测结果对应各自的测试环境与语料，不作为当前所有场景的准确率或响应时间保证。具体记录见 [更新日志](CHANGELOG.md) 和 [架构说明](docs/architecture.md)。

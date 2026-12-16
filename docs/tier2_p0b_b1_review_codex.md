@@ -32,4 +32,4 @@ Windows，Python 3.12.10，pytest 8.4.2，Alembic 1.20.1，Node 24.24.0。PYTHON
 
 验收前 snapshot/gemini-2026-12-11，aaa4ea8，24 个跟踪修改、53 个未跟踪文件、无暂存。涉及多轮。建议现在单独盘点前期稳定成果，返修复验后再分 T11、迁移基线、文档建立回滚点。逐块检查共享配置、CI、run_acceptance、CHANGELOG 和依赖，排除 real_benchmark_68.json、凭据、现场资料、数据库、备份、日志、缓存及本地依赖。未提交、打标签、推送。B1 通过后再按 [V2.1 A](tier2_tech_review_v2_1.md) 复核三对评测样本，暂缓 Redis。
 
-> 2026-12-15 最新决定。开发、测试与部署统一 PostgreSQL。停止 SQLite 返修，B1 待复验。当前仅推进 [B1-PG01](tier2_p0b_pg01.md)，下文冲突部分保留为历史。
+> 2026-12-16 进展。开发、测试与部署目标统一 PostgreSQL。[B1-PG01 已通过](tier2_p0b_pg01_review_codex.md)，B1 尚未完成。下一步验证 PostgreSQL 结构漂移。下文冲突部分保留为历史。

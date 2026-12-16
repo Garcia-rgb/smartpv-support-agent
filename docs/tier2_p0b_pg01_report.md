@@ -1,7 +1,7 @@
 # 第二梯队 B1-PG01 交付报告（真实隔离 PostgreSQL 空库迁移与试点启动）
 
-日期：2026-12-15  
-对照依据：[协作流程](agent_workflow.md)、[数据库决策与 B1-PG01](tier2_p0b_pg01.md)  
+日期：2026-12-15
+对照依据：[协作流程](agent_workflow.md)、[数据库决策与 B1-PG01](tier2_p0b_pg01.md)
 范围声明：严格限定于 `B1-PG01` 单卡范围，未操作已有业务库，未修改 `0001_initial_schema` 历史结构语义，未提前开展旧库搬迁、备份/恢复演练、T11 单位后缀返修、Redis/B2、桌面客户端、Git 提交或部署。
 
 ---
@@ -76,11 +76,11 @@ python -W error::pytest.PytestUnhandledThreadExceptionWarning -m pytest tests/te
 ## 五、变更清单与未验项
 
 ### 5.1 本卡改动文件
-- 新增：[tests/test_pg_b1_pg01.py](file:///d:/agent1/projects/smartpv-support-agent/tests/test_pg_b1_pg01.py)
-- 新增：[docs/tier2_p0b_pg01_report.md](file:///d:/agent1/projects/smartpv-support-agent/docs/tier2_p0b_pg01_report.md)
-- 更新：[CHANGELOG.md](file:///d:/agent1/projects/smartpv-support-agent/CHANGELOG.md)（在 `## [Unreleased]` 下补充 `B1-PG01` 条目）
+- 新增：[tests/test_pg_b1_pg01.py](../tests/test_pg_b1_pg01.py)
+- 新增：[docs/tier2_p0b_pg01_report.md](tier2_p0b_pg01_report.md)
+- 更新：[CHANGELOG.md](../CHANGELOG.md)（在 `## [Unreleased]` 下补充 `B1-PG01` 条目）
 - 未改动 `migrations/versions/0001_initial_schema.py`、`src/support_agent/*` 或 `scripts/*`（经实测现有实现在真实 PG16 + pgvector 下已可走通上述行为）。
 
 ### 5.2 未验证项与后续衔接
 - **前端 Node 测试**：当前 Windows Shell 实测 `node=missing`（未安装 Node.js），本轮未在本地重跑 `tests/js/*.cjs`（本卡未改动任何 JS/前端文件）。
-- **本卡范围外留待后续独立卡片实施项**（见 [tier2_p0b_pg01.md](file:///d:/agent1/projects/smartpv-support-agent/docs/tier2_p0b_pg01.md) 后续顺序）：额外唯一索引与默认值漂移的 PG 实测、`pg_dump`/`pg_restore` 恢复演练、默认配置与测试环境全量切换 PostgreSQL、移除 SQLite 运行依赖、T11 单位后缀修复、B2 Redis 共享状态与桌面客户端。
+- **本卡范围外留待后续独立卡片实施项**（见 [tier2_p0b_pg01.md](tier2_p0b_pg01.md) 后续顺序）：额外唯一索引与默认值漂移的 PG 实测、`pg_dump`/`pg_restore` 恢复演练、默认配置与测试环境全量切换 PostgreSQL、移除 SQLite 运行依赖、T11 单位后缀修复、B2 Redis 共享状态与桌面客户端。

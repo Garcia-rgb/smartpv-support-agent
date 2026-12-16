@@ -1,6 +1,6 @@
 # SmartPV 第二梯队技术复评 V2.1
 
-> 2026-12-15 最新决定。开发、测试与部署统一 PostgreSQL。停止 SQLite 返修，B1 待复验。当前仅推进 [B1-PG01](tier2_p0b_pg01.md)，下文冲突部分保留为历史。
+> 2026-12-16 进展。开发、测试与部署目标统一 PostgreSQL。[B1-PG01 已通过](tier2_p0b_pg01_review_codex.md)，B1 尚未完成。下一步验证 PostgreSQL 结构漂移。下文冲突部分保留为历史。
 
 2026-12-15 · 设计建议，未实施。补充 [V2.0](tier2_implementation_v2.md) 与 [桌面端方案](remote_client_plan_2026-12-15.md)。P0-B1 仍按原要求交付和验收。本文不改变当前任务、权限和既有安全门槛。
 
