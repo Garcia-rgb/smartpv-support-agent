@@ -1,6 +1,7 @@
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from support_agent.config import Settings, get_settings
 from support_agent.main import app
 from support_agent.models import Conversation, UserAccount

@@ -4,6 +4,7 @@ import hmac
 import json
 
 import pytest
+
 from support_agent.services.security import create_confirmation_token, verify_confirmation_token
 
 

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from support_agent.config import Settings
 from support_agent.models import AuditLog
 from support_agent.services.agent import SupportAgent

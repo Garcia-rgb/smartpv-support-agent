@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+
 from support_agent.config import Settings, get_settings
 from support_agent.observability import RequestTrace, request_trace
 from support_agent.services.agent import SupportAgent

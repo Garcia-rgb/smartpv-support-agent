@@ -2,6 +2,7 @@ import io
 import zipfile
 
 import pytest
+
 from support_agent.services.data_check import compare_tables, read_table
 
 

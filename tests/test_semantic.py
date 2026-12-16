@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from support_agent.config import EMBEDDING_DIMENSIONS, Settings
 from support_agent.models import DocumentChunk, SourceDocument
 from support_agent.services.embeddings import local_embedding

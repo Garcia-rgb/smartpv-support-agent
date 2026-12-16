@@ -1,4 +1,5 @@
 import pytest
+
 from support_agent.services.tools import (
     ToolError,
     has_structured_anchor,

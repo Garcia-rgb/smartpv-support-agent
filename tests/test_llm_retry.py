@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+
 from support_agent.config import Settings
 from support_agent.services.llm import (
     AssistantTurn,
