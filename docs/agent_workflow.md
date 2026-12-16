@@ -2,6 +2,10 @@
 
 2026-12-15 起用于后续方案。参考 Matt Pocock 的 [可组合技能](https://github.com/mattpocock/skills) 和 [Ralph 教程](https://www.aihero.dev/getting-started-with-ralph)。以下为项目约定。无需安装插件或依赖特定斜杠命令。用户明确指令优先。
 
+## Git 工作方式（2026-12-16 更新）
+
+日常更新直接使用 `main`。Gemini 按任务卡交付，Codex 验收并核对暂存内容。每次本地提交后直接推送到 `origin/main`，核对远端提交号。保留旧分支供追溯，遇到分叉先核查，不强推。
+
 ## 按任务选择起点
 
 - 已完成的交付直接进入独立验收。没有历史红灯记录就注明，不补造 TDD 过程。
