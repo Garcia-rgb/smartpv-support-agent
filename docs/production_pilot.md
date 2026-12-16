@@ -1,6 +1,6 @@
 # SmartPV Linux 试点与正式发布
 
-v1.19.0 试点启动前必须先独立完成数据库迁移。当前仅验证了源码检出目录与一次性 PostgreSQL 实例，详见[部署说明](deployment.md#数据库)。下方历史试点脚本仍使用 SQLite，尚未验收新版本的自动部署。请勿直接用于已有业务库。
+v1.19.1 试点启动前必须先独立完成数据库迁移。当前仅验证了源码检出目录与一次性 PostgreSQL 实例，详见[部署说明](deployment.md#数据库)。下方历史试点脚本仍使用 SQLite，尚未验收新版本的自动部署。请勿直接用于已有业务库。
 
 ## AutoDL 个人验证
 
@@ -18,7 +18,7 @@ v1.19.0 试点启动前必须先独立完成数据库迁移。当前仅验证了
 设置 `SMARTPV_PILOT_INDEX_URL` 可选可信 HTTPS 源。
 用通过验收的环境导出依赖版本，并由 `SMARTPV_PILOT_CONSTRAINTS` 指定约束文件以复装。
 基础部署之后安装 OCR 依赖、重启试点服务，再补做图片冒烟。
-`python scripts/deployment_smoke.py --version 1.19.0` 检查登录、会话持久化、请求重试去重、
+`python scripts/deployment_smoke.py --version 1.19.1` 检查登录、会话持久化、请求重试去重、
 刷题和点表生成。传入 `--ocr-image` 可增加一张合成 PNG 的图片识别验收。
 个人联调的隔离库可加 `--seed-synthetic` 检查带引用的回答。
 

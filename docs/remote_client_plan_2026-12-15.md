@@ -1,6 +1,6 @@
 # SmartPV 远程客户端与对话管理方案
 
-> 2026-12-16 进展。开发、测试与部署目标统一 PostgreSQL。[B1-PG01 已通过](tier2_p0b_pg01_review_codex.md)，B1 尚未完成。下一步验证 PostgreSQL 结构漂移。下文冲突部分保留为历史。
+> 2026-12-16 进展。开发、测试与部署目标统一 PostgreSQL。[B1-PG01 已通过](tier2_p0b_pg01_review_codex.md)，B1 尚未完成。[PG02 已通过](tier2_p0b_pg02_final_review_codex.md)，下一步为 [PG03 隔离恢复](tier2_p0b_pg03.md)。下文冲突部分保留为历史。
 
 2026-12-15 · 设计评审稿，未实施。供 Gemini 分阶段读取。本文不授权修改数据库、清理历史数据、发布安装包或部署。
 

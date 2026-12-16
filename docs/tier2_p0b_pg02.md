@@ -1,5 +1,7 @@
 # B1-PG02｜拒绝结构异常的 PostgreSQL 库
 
+> 2026-12-16 [最终复验已通过](tier2_p0b_pg02_final_review_codex.md)。以下为当时记录。
+
 待用户转发实施 · AFK · 依赖 [PG01](tier2_p0b_pg01_review_codex.md)。沿用 [工作流程](agent_workflow.md) 和本机一次性容器。仅修改结构比对、相关迁移保护、对应测试与报告。禁止改写 0001、真实库、自动修复数据、提前切换默认后端或开展 B2。
 
 ## 验收场景

@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+## [1.19.1] - 2026-12-16
+
+[PG02 最终验收通过](docs/tier2_p0b_pg02_final_review_codex.md)。修复 PostgreSQL 额外唯一限制、部分索引和服务端默认值漏检，减少诊断输出与 pytest 失败报告中的敏感内容回显。下列返修过程按时间倒序保留。默认后端与历史数据库未切换。[PG03](docs/tier2_p0b_pg03.md) 已完成隔离可行性验证，尚未交付工具。
+
+### 2026-12-16 · 第二梯队 B1-PG02 收尾测试侧局部补修（阻塞项 B）
+- **真实调用路径先验泄漏与脱敏助手统一加固**：在 `tests/test_pg_b1_pg01.py` 与 `tests/test_pg_b1_pg02.py` 新增 `__tracebackhide__ = True` 的 `_assert_exit_code`（保留 `check_schema.py` 严格退出码 `1` 校验）、`_parse_json_stdout`（脱离 `except` 块调用 `pytest.fail` 防止回显 `JSONDecodeError` 原文）及 `_assert_output_contains`，消除全部裸 `.returncode`、`json.loads(...)` 与原文拼接断言，统一改为先调用 `_assert_no_secret_leak` 再校验退出状态与解析结果。
+- **真实入口故障注入验证与回归**：在 `tests/test_pg_b1_pg02.py` 新增 `test_b1_pg02_finish_b_real_callsites_redacted_on_failure`（以无 Docker pytest 插件覆盖 PG01/PG02 实际调用点的 `stdout`/`stderr` 泄漏、退出码失败、严格 `1` 失配及非法 JSON），并扩充 `finish_b` 覆盖 `SUBPROCESS_OUTPUT_MISSING`；全仓 Ruff 退出码 `0`，PG01 + PG02 统一回归 `15 passed in 209.78s`（日志存 `.pytest-runs/pg02_finish_b_patch.log`），容器零残留，复用未改动的 `tests/test_migrations.py` 结果（`8 passed, 1 skipped`），未执行全量 `pytest` 与 Node 测试；详见 [B1-PG02 收尾交付报告](docs/tier2_p0b_pg02_finish_report.md)。
+
+### 2026-12-16 · 第二梯队 B1-PG02 收尾（诊断脱敏与部分唯一索引检测）
+- [Codex 独立验收](docs/tier2_p0b_pg02_finish_review_codex.md)通过默认值脱敏与部分索引检查。测试助手本身通过，实际调用处在退出码异常时仍可能回显子进程输出。沿用本卡补修测试诊断，暂不关闭 PG02。
+- **默认值与测试失败输出脱敏**：在 `src/support_agent/migrations_support.py` 中移除服务端默认值差异消息里的默认表达式原文，仅保留表、列与差异类型；在 `tests/test_pg_b1_pg01.py` 与 `tests/test_pg_b1_pg02.py` 中以 `__tracebackhide__ = True` + `pytest.fail` 固定分类提示加固 `_assert_no_secret_leak` 与子进程退出检查（`_assert_exit_zero` / `_assert_exit_nonzero`），防止 pytest 断言重写及失败路径回显凭据或敏感标记。
+- **PostgreSQL 部分唯一索引语义检测**：在 `src/support_agent/migrations_support.py` 新增 `_actual_index_has_filter` 与 `_expected_index_has_filter`，利用 Inspector `dialect_options` 检出同名同列但带有未声明 `WHERE` 过滤条件的索引漂移（不输出谓词原文常量），保留 PG02-R1 索引识别与表级唯一约束去重；在 `tests/test_pg_b1_pg02.py` 完成同名停用账号写入弱化对照、启动与迁移/旧库纳管阻断验证。
+- **模块级回归结果**：全仓 Ruff 退出码 `0`；PG01 + PG02/R1/收尾 + `tests/test_migrations.py` 统一模块级回归 `22 passed, 1 skipped`（退出码 `0`），完整日志存 `.pytest-runs/pg02_finish_module.log`，容器零残留（本轮按模块级策略未执行全量 `pytest` 与 Node 前端测试）；详见 [B1-PG02 收尾交付报告](docs/tier2_p0b_pg02_finish_report.md)。
+
+### 2026-12-16 · 第二梯队 B1-PG02-R1（按数据库方言识别额外唯一索引）
+- [Codex 独立复验通过](docs/tier2_p0b_pg02_r1_review_codex.md)。第三个名称对照验证结构检查、启动与旧库纳管均能正确阻断。下一批合并[诊断脱敏与部分索引检查](docs/tier2_p0b_pg02_finish.md)，PG02 尚未整体验收。
+- **方言与约束归属修复**：在 `src/support_agent/migrations_support.py` 新增 `_is_constraint_backing_index`，仅对 `duplicates_constraint`、`unique` 且属于实际表级约束名，或 `dialect == "sqlite"` 下的 `sqlite_autoindex_*` 予以豁免；修复 PostgreSQL 上名为 `sqlite_autoindex_probe` 的独立唯一索引漏检问题，同时保留表级唯一约束支撑索引去重。
+- **同构对照与模块级回归**：在 `tests/test_pg_b1_pg02.py` 新增 `unexpected` 与 `sqlite_autoindex_probe` 参数化对照及 head/无版本旧库、`pilot`/`production` 启动阻断验证；模块级回归（PG01 + PG02 + 迁移启动）`19 passed, 1 skipped`（退出码 `0`），完整日志存 `.pytest-runs/pg02_r1_module.log`，复用定稿后全仓 Ruff `All checks passed!`（本轮未执行全量 `pytest` 与 Node 前端测试）；详见 [B1-PG02-R1 交付报告](docs/tier2_p0b_pg02_r1_report.md)。
+
+### 2026-12-16 · 第二梯队 B1-PG02（拒绝结构异常的 PostgreSQL 库）
+- **[Codex 独立验收](docs/tier2_p0b_pg02_review_codex.md)部分通过**。既有专项通过，额外复现 PostgreSQL 唯一索引漏检、异常旧库仍可纳管和默认值原文回显。先做 [PG02-R1](docs/tier2_p0b_pg02_r1.md)，再处理脱敏。另记录同名部分索引替换漏检。以下为 Gemini 交付记录。
+- **结构漂移检测补全**：在 `src/support_agent/migrations_support.py` 中新增多余独立索引/唯一索引差集检出（过滤 PG 唯一约束 backing index 与 SQLite autoindex 避免重复报错）、`UniqueConstraint` 双向数量与命名比对（支持在已有唯一约束同列上追加约束的检出），以及仅面向数据库 `server_default` 的 `_normalize_server_default` 核对（严格区分 ORM Python 侧 `default`）。
+- **一次性真实 PG16 TDD 验证**：新增 `tests/test_pg_b1_pg02.py`（`smartpv-b1pg02-` 前缀随机凭据容器，不继承 `.env` 且零残留），逐行为验证干净库允许同用户创建两条会话、额外唯一索引 `unexpected` 拒绝、额外唯一约束不重复报索引错误、`server_default` 区分 Python `default`、head 与无版本旧库拒绝 `migrate.py` / `--stamp-legacy-if-match` 并完整保留已有数据/版本/漂移对象，以及相同 `pilot`/`production` 配置下正向启动对照与漂移拒绝（输出脱敏）；`tests/test_migrations.py` 补充 `test_normalize_server_default_variants`。
+- **回归结果**：全仓 Ruff 退出码 `0`；PG01 + PG02 + 迁移专项 `16 passed, 1 skipped`；全量隔离 pytest `473 passed, 2 skipped`；本机环境缺少 `node` 未重跑前端测试（本卡未改 JS）；详见 [B1-PG02 交付报告](docs/tier2_p0b_pg02_report.md)。
+
 ## [1.19.0] - 2026-12-16
 
 开发分支版本，包含流式会话、检索与任务评测、Alembic 基线和一次性 PostgreSQL 集成测试。下列阶段记录保留交付当时的状态。当前结论以 [PG01 独立复验](docs/tier2_p0b_pg01_review_codex.md) 为准。PG01 通过，B1 仍在进行。默认数据库尚未切换，不包含生产迁移或上线。
