@@ -189,9 +189,9 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="光伏电站技术支持 Agent",
+    title="SmartPV 光伏助手",
     version=__version__,
-    description="光伏电站技术支持 Agent：RAG、工具调用、人工确认、评测与审计",
+    description="SmartPV 光伏助手：RAG、工具调用、人工确认、评测与审计",
     lifespan=lifespan,
 )
 app.middleware("http")(request_observability)

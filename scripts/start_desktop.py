@@ -19,7 +19,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".localdeps")]
 
 LOADING_HTML = """<!doctype html><meta charset="utf-8"><title>正在启动</title>
 <body style="background:#eef3f8;color:#18334a;font:18px Microsoft YaHei;padding:15vh 12vw">
-<h1>光伏技术支持</h1><p>正在加载本机服务，请稍候…</p>
+<h1>SmartPV 光伏助手</h1><p>正在加载本机服务，请稍候…</p>
 <p>首次启动需要准备运行环境，无需重复双击。窗口加载完成后会自动进入登录页面。</p>
 <p id="elapsed">已等待 0 秒</p><script>const began=Date.now();setInterval(()=>
 document.getElementById('elapsed').textContent='已等待 '+
@@ -63,7 +63,7 @@ def main() -> int:
     profile.mkdir(parents=True, exist_ok=True)
     webview.settings["ALLOW_DOWNLOADS"] = True
     window = webview.create_window(
-        f"光伏技术支持 · v{__version__}", html=LOADING_HTML,
+        f"SmartPV 光伏助手 · v{__version__}", html=LOADING_HTML,
         width=1320, height=900, min_size=(900, 650), background_color="#ffffff",
     )
     def loaded(*_args):
@@ -247,6 +247,6 @@ if __name__ == "__main__":
             import ctypes
 
             ctypes.windll.user32.MessageBoxW(
-                0, f"客户端启动失败。请查看日志：{log}", "光伏技术支持", 0x10,
+                0, f"客户端启动失败。请查看日志：{log}", "SmartPV 光伏助手", 0x10,
             )
         raise

@@ -51,14 +51,14 @@ def app_answer(text: str, settings: Settings) -> str | None:
             paths.append(f"远程生成模型配置为 **{settings.llm_model}**{approval}。")
         if not paths:
             paths.append("当前没有启用生成式大模型，使用本地规则、计算工具和知识库检索来回答。")
-        return f"我是 SmartPV 技术支持助手（v{__version__}）。" + "".join(paths)
+        return f"我是 SmartPV 光伏助手（v{__version__}）。" + "".join(paths)
     if question.lower() in {"你好", "您好", "嗨", "hello", "hi", "在吗"}:
-        return "你好，我是 SmartPV 技术支持助手。你可以问我能做什么，也可以直接输入问题。"
+        return "你好，我是 SmartPV 光伏助手。你可以问我能做什么，也可以直接输入问题。"
     if question in {"谢谢", "谢谢你", "多谢", "感谢", "辛苦了"}:
         return "不客气，有其他问题可以继续问我。"
     if question in {"你是谁", "你能做什么", "你能干什么", "你有什么功能", "怎么用", "你叫什么"}:
         return (
-            "我是 SmartPV 技术支持助手，可以查设备资料、协助排障、讲解题目、"
+            "我是 SmartPV 光伏助手，可以查设备资料、协助排障、讲解题目、"
             "识别截图、制作点表和做简单计算。你也可以问我当前使用的模型，"
             "或用「通用：」开头提出写作、翻译等问题。"
         )

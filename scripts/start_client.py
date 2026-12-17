@@ -135,7 +135,7 @@ def start_local_model(settings) -> subprocess.Popen | None:
     return process
 
 
-CONSOLE_TITLE = "光伏电站技术支持 Agent"
+CONSOLE_TITLE = "SmartPV 光伏助手"
 
 
 def set_console_title(title: str) -> None:
@@ -176,7 +176,7 @@ def main() -> int:
     set_console_title(CONSOLE_TITLE)
 
     print("=" * 62)
-    print("  光伏电站技术支持 Agent · 本地客户端")
+    print("  SmartPV 光伏助手 · 本地客户端")
     print("=" * 62)
     print(f"  知识库：{corpus_summary()}")
     report_model(settings)

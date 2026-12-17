@@ -8,7 +8,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LAUNCHER_NAME = "光伏电站技术支持 Agent.cmd"
+LAUNCHER_NAME = "SmartPV 光伏助手.lnk"
+LEGACY_LAUNCHER_NAME = "光伏电站技术支持 Agent.cmd"
 
 def desktop_directory() -> Path:
     """读注册表拿桌面路径，能正确处理被 OneDrive 重定向的情况。"""
@@ -48,10 +49,11 @@ def main() -> int:
 
     windowed_python = Path(sys.executable).with_name("pythonw.exe")
     interpreter = str(windowed_python) if windowed_python.exists() else sys.executable
-    destination = desktop_directory() / LAUNCHER_NAME.replace(".cmd", ".lnk")
+    destination = desktop_directory() / LAUNCHER_NAME
+    icon = ROOT / ".desktop/SmartPV-Sun.ico"
     create_shortcut(destination, interpreter, '"' + str(script) + '"', ROOT,
-                    ROOT / "static/app-icon.ico")
-    legacy = desktop_directory() / LAUNCHER_NAME
+                    icon if icon.is_file() else ROOT / "static/app-icon.ico")
+    legacy = desktop_directory() / LEGACY_LAUNCHER_NAME
     if legacy.exists():
         archive = ROOT / ".desktop/legacy-desktop-launcher.cmd"
         archive.parent.mkdir(parents=True, exist_ok=True)

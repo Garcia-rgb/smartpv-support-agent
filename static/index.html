@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>光伏电站技术支持 Agent</title>
+<title>SmartPV 光伏助手</title>
 <link rel="icon" type="image/svg+xml" href="/static/app-icon.svg">
 <style>
   :root {
@@ -235,7 +235,6 @@
 
   .empty { text-align: center; color: var(--muted); padding: 56px 20px; }
   .empty h2 { font-size: 17px; color: var(--text); margin: 0 0 6px; }
-  .empty p { margin: 0 0 4px; font-size: 13.5px; }
   .typing span {
     display: inline-block; width: 6px; height: 6px; margin-right: 3px; border-radius: 50%;
     background: #a9b8c7; animation: b 1.2s infinite;
@@ -352,7 +351,7 @@
 <body>
 <div class="login-screen" id="loginScreen">
   <form class="login-card" id="loginForm">
-    <h1>登录技术支持助手</h1>
+    <h1>登录 SmartPV 光伏助手</h1>
     <p id="loginHint" role="status">请输入账号和密码。</p>
     <label for="loginName">账号</label>
     <input id="loginName" name="username" value="admin" autocomplete="username" required>
@@ -424,7 +423,7 @@
 <div class="app" id="appRoot" hidden>
   <aside class="sidebar">
     <div class="brand">
-      <h1>光伏电站技术支持</h1>
+      <h1>SmartPV 光伏助手</h1>
       <p>Knowledge Base Agent</p>
     </div>
     <div class="side-body">
@@ -451,7 +450,7 @@
   <main class="main">
     <div class="topbar">
       <button class="ghost history-toggle" id="historyToggle" type="button" aria-expanded="false">历史对话</button>
-      <span class="title">技术支持助手</span>
+      <span class="title">SmartPV 光伏助手</span>
       <span class="badge" id="modeBadge">…</span>
       <span class="spacer"></span>
     </div>
@@ -1048,9 +1047,7 @@ function clearTyping() { const t = $('typing'); if (t) t.remove(); }
 function scroll() { const m = $('messages'); m.scrollTop = m.scrollHeight; }
 
 function showEmpty() {
-  wrap.innerHTML =
-    '<div class="empty"><h2>光伏电站技术支持 Agent</h2>' +
-    '<p>描述现场问题、输入学习题目，或上传和粘贴截图。</p></div>';
+  wrap.innerHTML = '<div class="empty"><h2>SmartPV 光伏助手</h2></div>';
 }
 
 /* ---------- 交互 ---------- */
