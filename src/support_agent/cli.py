@@ -52,27 +52,104 @@ def _installed_version(name: str) -> str:
         return "not installed"
 
 
-async def _database_row(settings: Any) -> Row:
-    """连一次库并数一下语料规模。
+_KNOWN_DB_BACKENDS = frozenset(
+    {"postgresql", "sqlite", "mysql", "mariadb", "oracle", "mssql"}
+)
 
-    「连不上」和「连上了但还没导语料」是两种不同的状态，前者是 WARN（还没准备好），
-    后者是 OK 但数字为 0——把两者分开，才能一眼看出该去修配置还是该去导语料。
-    """
-    from sqlalchemy import func, select
+
+def _parse_database_backend(raw_url: Any) -> tuple[str, bool]:
+    """安全解析数据库后端名称；不回显地址、凭据、驱动细节或原始异常。"""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return "unknown", False
+    from sqlalchemy.engine import make_url
+
+    try:
+        parsed = make_url(raw_url.strip())
+    except Exception:
+        return "unknown", False
+    backend = (parsed.get_backend_name() or "").strip().lower()
+    if backend not in _KNOWN_DB_BACKENDS:
+        return "unknown", True
+    return backend, True
+
+
+async def _database_row(settings: Any) -> Row:
+    """连一次库并数一下语料规模，严格脱敏所有连接串、凭据、SQL 与原始异常。"""
+    from sqlalchemy import text
     from sqlalchemy.ext.asyncio import create_async_engine
 
-    from .models import DocumentChunk, SourceDocument
+    backend, url_valid = _parse_database_backend(getattr(settings, "database_url", None))
+    if not url_valid:
+        return (
+            "database",
+            WARN,
+            "backend=unknown | status=config_error | category=DATABASE_URL_INVALID"
+            " | action=check DATABASE_URL syntax and driver configuration",
+        )
 
-    engine = create_async_engine(settings.database_url)
+    try:
+        engine = create_async_engine(settings.database_url)
+    except Exception:
+        return (
+            "database",
+            WARN,
+            f"backend={backend} | status=config_error | category=DATABASE_ENGINE_INIT_FAILED"
+            " | action=check DATABASE_URL dialect, async driver, and connection options",
+        )
+
+    documents = 0
+    chunks = 0
+    connected = False
+    failure_category: str | None = None
+    failure_action = ""
+    dispose_failed = False
+
     try:
         async with engine.connect() as connection:
-            documents = await connection.scalar(select(func.count()).select_from(SourceDocument))
-            chunks = await connection.scalar(select(func.count()).select_from(DocumentChunk))
-    except Exception as exc:  # 文件不存在、表未建、PG 没起，对自检来说都是「库还没准备好」
-        return "database", WARN, f"{settings.database_url} | {type(exc).__name__}: {exc}"
+            connected = True
+            documents = int(
+                (await connection.scalar(text("SELECT COUNT(*) FROM source_documents"))) or 0
+            )
+            chunks = int(
+                (await connection.scalar(text("SELECT COUNT(*) FROM document_chunks"))) or 0
+            )
+    except Exception:
+        if not connected:
+            failure_category = "DATABASE_CONNECT_FAILED"
+            failure_action = (
+                "verify database service is running, reachable, and credentials are valid"
+            )
+        else:
+            failure_category = "DATABASE_QUERY_FAILED"
+            failure_action = (
+                "run database migrations (scripts/migrate.py) and verify schema compatibility"
+            )
     finally:
-        await engine.dispose()
-    return "database", OK, f"{settings.database_url} | {documents} documents / {chunks} chunks"
+        try:
+            await engine.dispose()
+        except Exception:
+            dispose_failed = True
+
+    if failure_category is not None:
+        cleanup_part = " | cleanup=DATABASE_DISPOSE_FAILED" if dispose_failed else ""
+        return (
+            "database",
+            WARN,
+            f"backend={backend} | status=unavailable | category={failure_category}"
+            f"{cleanup_part} | action={failure_action}",
+        )
+    if dispose_failed:
+        return (
+            "database",
+            WARN,
+            f"backend={backend} | status=cleanup_error | category=DATABASE_DISPOSE_FAILED"
+            " | action=inspect database driver and connection pool cleanup",
+        )
+    return (
+        "database",
+        OK,
+        f"backend={backend} | status=connected | {documents} documents / {chunks} chunks",
+    )
 
 
 async def _embedding_row(settings: Any, deep: bool) -> Row:

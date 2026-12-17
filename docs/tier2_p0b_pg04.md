@@ -2,7 +2,7 @@
 
 2026-12-16 · v1.20.0 / c42a0d7 · [协作方式](agent_workflow.md) · [阶段计划](tier2_implementation_v2.md) · [PG03 验收](tier2_p0b_pg03_review_codex.md)
 
-[PG04-A R1 已验收](tier2_p0b_pg04_a_review_codex.md)。当前只执行末节 PG04-B1。
+[PG04-A 已通过](tier2_p0b_pg04_a_review_codex.md)，[PG04-B1 R1 已通过](tier2_p0b_pg04_b1_review_codex.md)。下一步 PG04-B2 先评审桌面 SQLite 兼容与开发、部署配置，尚未切换默认数据库。
 
 ## PG04-A 历史任务
 
@@ -28,7 +28,7 @@ tests/conftest.py 在 hermetic_settings 运行前导入应用，db_session 使�
 - PG04-B 统一开发与部署入口。src/support_agent/config.py、.env.example 与 Dockerfile 仍默认 SQLite，docker-compose.yml 已指定 PostgreSQL。建议显式配置 PostgreSQL，缺配置时启动给出脱敏提示，保留离线帮助与版本命令。先核实桌面、CLI、历史备份入口的兼容影响，涉及用户数据或启动方式的选择单独确认。
 - PG04 收尾验证源码及 Compose 的空库迁移、重复启动、漂移拒绝与业务回读。回退使用原版本及独立旧配置，禁止自动搬迁或改写旧库。再评估 PG05 打包，B1 通过后才进入 B2。
 
-## PG04-B1 给 Gemini 的执行提示词
+## PG04-B1 初次交付规格（历史）
 
 AFK，基于已验收 PG04-A。先读 [协作流程](agent_workflow.md) 和本卡。只做开发与部署入口切换前的 doctor 数据库诊断脱敏。当前 src/support_agent/cli.py 的 _database_row 在成功和异常路径拼接完整地址，创建引擎也在异常处理外。切换至含凭据的 PostgreSQL 配置前先处理这一点。
 

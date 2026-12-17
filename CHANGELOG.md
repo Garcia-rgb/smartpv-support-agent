@@ -2,9 +2,20 @@
 
 ## [Unreleased]
 
+[PG04-B1 R1 独立验收通过](docs/tier2_p0b_pg04_b1_review_codex.md)。doctor 在无效数据库配置下仍完成缓存检查与汇总，数据库诊断不回显连接串。默认后端未切换。
+
 - 2026-12-17 客户端、登录页、对话页和助手自我介绍统一使用「SmartPV 光伏助手」。新会话欢迎区仅保留标题，输入框提示不变。
 
 [PG04-A R1 独立验收通过](docs/tier2_p0b_pg04_a_review_codex.md)。共享业务测试使用隔离 PostgreSQL。应用默认后端与版本保持不变。
+
+### 2026-12-17 · 第二梯队 B1-PG04-B1-R1（冷启动 CLI 隔离与缓存 ORM 按需导入）
+- **延迟导入缓存层 ORM 模型**：审查确认 `get_store` / `close_store` 与缓存探测不依赖数据库会话，仅 `load_hits_by_id` 使用 `DocumentChunk` 与 `SourceDocument`；在 `src/support_agent/services/cache.py` 将两者移入 `if TYPE_CHECKING:` 并在 `load_hits_by_id` 内按需导入，消除全新冷启动 `python -m support_agent doctor` 在无效 `DATABASE_URL` 下经 `_cache_row -> services/cache.py -> models -> db.py` 崩溃的阻断，保持缓存探测真实执行且不掩盖故障。
+- **冷启动矩阵与回归证据**：在 `tests/test_cli.py` 补充非数字端口、非法地址、缺失驱动、内存 SQLite 无表、造数 SQLite（`2 documents / 3 chunks`）、缓存不导入 `support_agent.db` 及替身缓存故障（`FAIL` / 退出 `1` / 释放存储）用例；合并回归（`tests/test_cli.py` 及 `test_cache.py` / `test_enterprise_framework.py` 回查过滤联动节点）`28 passed`（退出码 `0`，耗时 `20.54s`，日志存 `.pytest-runs/pg04_b1_r1_module.log`），全仓 Ruff `All checks passed!`，宿主机零容器残留，详见 [B1-PG04-B1 交付报告](docs/tier2_p0b_pg04_b1_report.md#5-pg04-b1-r1-修订返修记录2026-12-17)。
+
+### 2026-12-17 · 第二梯队 B1-PG04-B1（`doctor` 数据库诊断输出脱敏）
+- [Codex 独立验收部分通过](docs/tier2_p0b_pg04_b1_review_codex.md)。全新进程遇到无效数据库配置时仍会异常退出，非数字端口会回显合成标记。待 R1 修复，下方为初次交付记录。
+- **受控分阶段数据库自检与凭据脱敏**：在 `src/support_agent/cli.py` 新增 `_KNOWN_DB_BACKENDS` 与 `_parse_database_backend`，重写 `_database_row` 按地址解析（`DATABASE_URL_INVALID`）、引擎创建（`DATABASE_ENGINE_INIT_FAILED`）、数据库连接（`DATABASE_CONNECT_FAILED`）、语句计数查询（`DATABASE_QUERY_FAILED`）与连接池释放（`DATABASE_DISPOSE_FAILED`）分阶段受控处理，仅输出后端类型、状态、语料统计、安全错误分类与可操作建议，全面隐藏连接串、用户名、口令、查询参数、原始异常与 SQL，同时保留 `doctor` / `doctor --strict` 退出语义。
+- **CLI 验证与清理结果**：在 `tests/test_cli.py` 保留 SQLite 脱敏兼容验证，新增替身故障路径、真实子进程不可达 PG 地址脱敏与 PG04-A 临时 PostgreSQL 真实回读（`1 documents / 2 chunks`）用例；定稿后 CLI 回归 `18 passed`（退出码 `0`，耗时 `11.69s`，日志存 `.pytest-runs/pg04_b1_cli.log`），全仓 Ruff `All checks passed!`（退出码 `0`），宿主机无残留测试容器（未重跑全量 Python 与 Node 测试），初验发现的导入链问题已在 R1 解决，详见 [B1-PG04-B1 交付报告](docs/tier2_p0b_pg04_b1_report.md)。
 
 ### 2026-12-16 · 第二梯队 B1-PG04-A-R1（失败脱敏、启动清理异常链与全字段隔离）
 - **失败报告脱敏句柄**：在 `tests/pg_test_support.py` 将 `PgTestCluster.password` 设为 `repr=False` 并新增 `PgTestDatabase`（`__repr__` 与 `__str__` 不输出明文口令，仅在真正建连点通过 `render_url()` 获取连接串，新增基于 `hmac.compare_digest` 的 `matches_url` / `matches_settings` / `matches_session`），更新 `tests/conftest.py`、`tests/test_cache.py` 与 `tests/test_pg_b1_pg04_a.py`，实测两组预期失败的默认 pytest 输出均未出现合成口令或明文连接串。

@@ -18,12 +18,14 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 
 from ..config import Settings, get_settings
-from ..models import DocumentChunk, SourceDocument
+
+if TYPE_CHECKING:
+    from ..models import DocumentChunk, SourceDocument
 
 logger = logging.getLogger("support_agent.cache")
 
@@ -467,6 +469,8 @@ async def load_hits_by_id(
     """
     if not entries:
         return []
+    from ..models import DocumentChunk, SourceDocument
+
     ids = [chunk_id for chunk_id, _ in entries]
     query = select(DocumentChunk, SourceDocument).join(
         SourceDocument, SourceDocument.id == DocumentChunk.document_id
