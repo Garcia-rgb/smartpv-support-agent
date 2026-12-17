@@ -31,7 +31,7 @@ from fastapi import (
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1685,6 +1685,24 @@ async def get_session(
                         else None
                     ),
                 }
+    oam_ctx = await db.get(OamSessionContext, session_id)
+    attachments: list[str] = []
+    if oam_ctx is not None:
+        seen_names: set[str] = set()
+        for candidate in (oam_ctx.base_backup_name, oam_ctx.north_name):
+            if candidate and candidate not in seen_names:
+                seen_names.add(candidate)
+                attachments.append(candidate)
+        if oam_ctx.south_models_blob:
+            try:
+                stored_models = json.loads(oam_ctx.south_models_blob.decode("utf-8"))
+                if isinstance(stored_models, dict):
+                    for fname in stored_models:
+                        if fname and fname not in seen_names:
+                            seen_names.add(fname)
+                            attachments.append(fname)
+            except Exception:
+                pass
     return SessionResponse(
         id=conversation.id,
         user_id=conversation.user_id,
@@ -1695,6 +1713,113 @@ async def get_session(
                 "packages": packages.get(message.id, []),
                 **action_meta.get(message.id, {}),
             }) for message in messages],
+        attachments=attachments,
+    )
+
+
+@app.post("/sessions/{session_id}/messages/{message_id}/rewind")
+async def rewind_session_message(
+    session_id: str,
+    message_id: str,
+    db: DbDep,
+    user: AuthenticatedUser,
+    x_user_id: UserHeader = "demo-user",
+) -> dict:
+    conversation = await db.scalar(
+        select(Conversation).where(
+            Conversation.id == session_id,
+            *([] if user and user.role == "admin" else [
+                Conversation.user_id == (user.id if user else x_user_id)
+            ]),
+        )
+    )
+    if not conversation:
+        raise HTTPException(404, "会话不存在")
+    target = await db.scalar(
+        select(Message).where(Message.id == message_id, Message.session_id == session_id)
+    )
+    if not target:
+        raise HTTPException(404, "消息不存在")
+    if target.role != "user":
+        raise HTTPException(400, "只能从用户消息轮次开始重新编辑或重跑")
+    session_msgs = (
+        await db.execute(
+            select(Message.id, Message.created_at).where(Message.session_id == session_id)
+        )
+    ).all()
+    to_delete_ids = [
+        mid for mid, created_at in session_msgs if (created_at, mid) >= (target.created_at, target.id)
+    ]
+    if to_delete_ids:
+        await db.execute(delete(MessageImage).where(MessageImage.message_id.in_(to_delete_ids)))
+        await db.execute(delete(Feedback).where(Feedback.message_id.in_(to_delete_ids)))
+        await db.execute(
+            delete(OamPackageArtifact).where(OamPackageArtifact.message_id.in_(to_delete_ids))
+        )
+        await db.execute(delete(Message).where(Message.id.in_(to_delete_ids)))
+    await db.commit()
+    return {"session_id": session_id, "deleted_count": len(to_delete_ids)}
+
+
+@app.get("/sessions/{session_id}/attachments")
+async def download_session_attachment(
+    session_id: str,
+    filename: Annotated[str, Query(min_length=1, max_length=255)],
+    db: DbDep,
+    user: AuthenticatedUser,
+    x_user_id: UserHeader = "demo-user",
+) -> Response:
+    conversation = await db.scalar(
+        select(Conversation).where(
+            Conversation.id == session_id,
+            *([] if user and user.role == "admin" else [
+                Conversation.user_id == (user.id if user else x_user_id)
+            ]),
+        )
+    )
+    if not conversation:
+        raise HTTPException(404, "会话不存在")
+    oam_ctx = await db.get(OamSessionContext, session_id)
+    if oam_ctx is None:
+        raise HTTPException(404, "附件不存在")
+    content: bytes | None = None
+    if oam_ctx.base_backup_name == filename and oam_ctx.base_backup_data is not None:
+        content = oam_ctx.base_backup_data
+    elif oam_ctx.north_name == filename and oam_ctx.north_data is not None:
+        content = oam_ctx.north_data
+    elif oam_ctx.south_models_blob:
+        try:
+            stored_models = json.loads(oam_ctx.south_models_blob.decode("utf-8"))
+            if isinstance(stored_models, dict) and filename in stored_models:
+                content = base64.b64decode(stored_models[filename])
+        except Exception:
+            content = None
+    if content is None:
+        raise HTTPException(404, "附件不存在")
+    lower = filename.lower()
+    if lower.endswith(".xlsx"):
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        fallback_name = "attachment.xlsx"
+    elif lower.endswith(".csv"):
+        media_type = "text/csv; charset=utf-8"
+        fallback_name = "attachment.csv"
+    elif lower.endswith((".tar.gz", ".tgz")):
+        media_type = "application/gzip"
+        fallback_name = "attachment.tar.gz"
+    else:
+        media_type = "application/octet-stream"
+        fallback_name = "attachment.bin"
+    return Response(
+        content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": (
+                f"attachment; filename=\"{fallback_name}\"; filename*=UTF-8''"
+                + quote(filename)
+            ),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

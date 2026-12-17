@@ -236,6 +236,7 @@ class SessionResponse(BaseModel):
     user_id: str
     created_at: UtcDatetime
     messages: list[MessageView]
+    attachments: list[str] = Field(default_factory=list)
 
 
 class SessionSummary(BaseModel):
