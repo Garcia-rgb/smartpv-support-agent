@@ -342,10 +342,18 @@ class SupportAgent:
         self.rag = RAGService(db, settings=settings, reader=reader)
         self.llm = OpenAICompatibleClient(settings)
         self.local_llm = OpenAICompatibleClient(settings, local=True)
-        # 隐私分流启用后，旧 Agent Loop 只能用本地模型处理结构化工具请求。
+        # 隐私分流启用后，旧 Agent Loop 默认用本地模型处理结构化工具请求；
+        # 仅当显式启用 remote_agent_loop_enabled 且未受严格本地审批约束时，才由远程模型驱动 Agent Loop。
+        use_remote_loop = (
+            settings.remote_agent_loop_enabled
+            and self.llm.enabled
+            and not self.local_llm.enabled
+            and not settings.auto_public_chat
+            and settings.approved_remote_payloads is None
+        )
         self.model = model or (
             RuleBasedLocalModel()
-            if settings.privacy_routing_enabled
+            if (settings.privacy_routing_enabled and not use_remote_loop)
             else (self.llm if settings.llm_enabled else RuleBasedLocalModel())
         )
 
@@ -412,6 +420,8 @@ class SupportAgent:
         question: str | None = None,
         *,
         skill_id: str | None = None,
+        history: list[dict[str, str]] | None = None,
+        current_question: str | None = None,
     ) -> TurnOutcome:
         """模型调用前确定资料边界；公开调用绝不带历史或内部片段。"""
         question = question or text
@@ -462,10 +472,16 @@ class SupportAgent:
             answer = summarize_local_retrieval(text, hits)
             if private_model.enabled:
                 try:
+                    prompt_question = (
+                        current_question if (history and current_question) else question
+                    )
+                    kwargs: dict[str, Any] = {"skill_id": skill_id}
+                    if history:
+                        kwargs["history"] = history
                     answer = await private_model.answer(
-                        question,
+                        prompt_question,
                         self.evidence_contexts(question, hits, self.settings),
-                        skill_id=skill_id,
+                        **kwargs,
                     )
                 except LLMError as exc:
                     trace_event(
@@ -489,10 +505,16 @@ class SupportAgent:
             status = "completed"
             if private_model.enabled:
                 try:
+                    prompt_question = (
+                        current_question if (history and current_question) else question
+                    )
+                    kwargs_pf: dict[str, Any] = {"skill_id": skill_id}
+                    if history:
+                        kwargs_pf["history"] = history
                     answer = await private_model.answer(
-                        question,
+                        prompt_question,
                         self.evidence_contexts(question, hits, self.settings),
-                        skill_id=skill_id,
+                        **kwargs_pf,
                     )
                 except LLMError:
                     status = "degraded"
@@ -1006,10 +1028,21 @@ class SupportAgent:
         question = normalize_issue_input(text)
         text = normalize_issue_input(text, include_fields=False)
 
-        if self.settings.privacy_routing_enabled and not _local_tool_request(text):
+        use_remote_loop = (
+            self.settings.remote_agent_loop_enabled
+            and self.llm.enabled
+            and not self.local_llm.enabled
+            and not self.settings.auto_public_chat
+            and self.settings.approved_remote_payloads is None
+        )
+        if self.settings.privacy_routing_enabled and not use_remote_loop and not _local_tool_request(text):
             retrieval, contextual_question = conversation_context(question, history, self.settings)
+            turn_kwargs: dict[str, Any] = {"skill_id": skill.identifier if skill else None}
+            if history:
+                turn_kwargs["history"] = history
+                turn_kwargs["current_question"] = question
             turn = await self._privacy_knowledge_turn(
-                retrieval, contextual_question, skill_id=skill.identifier if skill else None
+                retrieval, contextual_question, **turn_kwargs
             )
             can_remote_general = (
                 not self.local_llm.enabled
@@ -1044,7 +1077,7 @@ class SupportAgent:
         # 而带设备序列号、算式或工单诉求的问法由工具承接、压根不查这份资料，
         # 拿同一把尺子量会量错：实测「SN-2024-000123 这台设备现在什么状态」缺失比例 0.62、
         # 「帮我建个工单」0.67，两条都被判成跑题去追问，设备查询与建工单于是永远走不到。
-        if not has_structured_anchor(text):
+        if not use_remote_loop and not has_structured_anchor(text):
             scope_reason = await self.rag.corpus_scope_reason(
                 text, corpus_id=self.settings.retrieval_corpus_id
             )
@@ -1064,7 +1097,7 @@ class SupportAgent:
         )
         result = await run_agent_loop(
             self.model,
-            text,
+            question if use_remote_loop else text,
             registry=registry,
             max_rounds=self.settings.agent_max_rounds,
             history=history,

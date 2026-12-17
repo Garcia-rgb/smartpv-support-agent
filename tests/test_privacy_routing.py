@@ -225,3 +225,86 @@ def test_low_evidence_fallback_never_emits_pv_hints_for_non_pv_weak_hits(db_sess
     )
     assert "串口参数" not in ans
     assert "资料不足以确定答案" in ans
+
+
+async def test_deepseek_thinking_and_history_messages_when_enabled(monkeypatch):
+    from support_agent.services.llm import OpenAICompatibleClient
+
+    sent_payloads = []
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "测试回答"}}], "usage": {}}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, *, json, headers):
+            sent_payloads.append(json)
+            return FakeResponse()
+
+    monkeypatch.setattr("support_agent.services.llm.httpx.AsyncClient", lambda **kw: FakeClient())
+    client = OpenAICompatibleClient(
+        routed_settings(
+            llm_model="deepseek-v4-flash",
+            llm_enable_thinking=True,
+            llm_max_output_tokens=1536,
+        )
+    )
+    await client.answer(
+        "台数为什么对不上？",
+        ["ctx"],
+        history=[
+            {"role": "user", "content": "12台阳光逆变器"},
+            {"role": "assistant", "content": "请补充每台容量和地址。"},
+        ],
+    )
+    payload = sent_payloads[-1]
+    assert "thinking" not in payload
+    assert payload["max_tokens"] == 1536
+    assert [m["role"] for m in payload["messages"]] == ["system", "user", "assistant", "user"]
+    assert payload["messages"][1]["content"] == "12台阳光逆变器"
+
+
+async def test_remote_agent_loop_enabled_routes_to_agent_loop(db_session, monkeypatch):
+    from support_agent.services.agent import SupportAgent
+    from support_agent.services.llm import AssistantTurn, OpenAICompatibleClient
+
+    called_messages = []
+
+    async def fake_chat_with_tools(self, messages, tools=None):
+        called_messages.append((messages, tools))
+        return AssistantTurn(content="1+1+1+6+6 共 15 台，与通信地址 1-12（12 个地址）不一致。")
+
+    monkeypatch.setattr(OpenAICompatibleClient, "chat_with_tools", fake_chat_with_tools)
+    agent = SupportAgent(
+        db_session,
+        Settings(
+            _env_file=None,
+            privacy_routing_enabled=True,
+            remote_agent_loop_enabled=True,
+            llm_enable_thinking=True,
+            allow_remote_llm=True,
+            approved_remote_payloads=None,
+            auto_public_chat=False,
+            llm_base_url="https://api.deepseek.com",
+            llm_api_key="fake-ds",
+            llm_model="deepseek-v4-flash",
+        ),
+    )
+    outcome = await agent.run_turn(
+        "型号阳光 容量1台20 1台400 1台50 6台1000 6台1100 通信地址1-12",
+        [{"role": "user", "content": "12台阳光逆变器"}],
+    )
+    assert outcome.status == "completed"
+    assert outcome.loop is not None
+    assert "15 台" in outcome.answer
+    assert len(called_messages) == 1
+    assert called_messages[0][1]  # tools schema provided

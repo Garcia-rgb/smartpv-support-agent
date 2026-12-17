@@ -13,6 +13,13 @@ MODEL = re.compile(
 BRANDS = {
     "华为": re.compile(r"华为|Huawei|SUN2000|SmartLogger", re.I),
     "固德威": re.compile(r"固德威|GoodWe|\bGW\d+[A-Z0-9-]*", re.I),
+    "阳光": re.compile(r"阳光|阳关|Sungrow|\bSG\d+[A-Z0-9-]*", re.I),
+    "锦浪": re.compile(r"锦浪|Ginlong|Solis", re.I),
+    "古瑞瓦特": re.compile(r"古瑞瓦特|Growatt", re.I),
+    "上能": re.compile(r"上能|Sineng", re.I),
+    "特变": re.compile(r"特变|TBEA", re.I),
+    "科华": re.compile(r"科华|Kehua", re.I),
+    "正泰": re.compile(r"正泰|CHINT|CPS", re.I),
 }
 _SHUCAI_E_DOMAIN_RE = re.compile(
     r"数采|采集器|SmartLogger|北向|南向|点表|104|遥测|遥信|遥控|遥调|MQTT|"
@@ -132,10 +139,18 @@ def identity_adjustment(query: str, content: str, settings: Settings | None = No
 
 
 def applicability_note(question: str, content: str) -> str:
+    notes: list[str] = []
+    qbrands = {name for name, p in BRANDS.items() if p.search(question)}
+    cbrands = {name for name, p in BRANDS.items() if p.search(content)}
+    if qbrands and cbrands and not (qbrands & cbrands):
+        notes.append(
+            f"[适用性警告：当前问题涉及{'、'.join(sorted(qbrands))}，本片段属于"
+            f"{'、'.join(sorted(cbrands))}，禁止套用其他品牌的菜单路径或专用参数。]"
+        )
     wanted, found = set(product_models(question)), set(product_models(content))
     if wanted and not wanted & found:
-        return (
+        notes.append(
             "[适用性：本片段未明确覆盖所问完整型号，只能参考通用核查；"
-            "不得认定型号专用参数、寄存器或操作步骤适用。]\n"
+            "不得认定型号专用参数、寄存器或操作步骤适用。]"
         )
-    return ""
+    return ("\n".join(notes) + "\n") if notes else ""

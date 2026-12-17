@@ -78,6 +78,8 @@ class Settings(BaseSettings, TuningParameters):
     approved_remote_payloads: tuple[PayloadDigest, ...] | None = None
     # 双资料库分流需显式开启；远程模型能否处理内部资料由当前业务规则决定。
     privacy_routing_enabled: bool = False
+    llm_enable_thinking: bool = False
+    remote_agent_loop_enabled: bool = False
     local_llm_base_url: str | None = None
     otel_exporter_otlp_endpoint: str | None = None
     otel_service_name: str = "smartpv-support-agent"

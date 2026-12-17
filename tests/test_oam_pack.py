@@ -1217,3 +1217,120 @@ def test_oam_pack_does_not_hijack_conceptual_or_tool_questions():
     q_tool = "数采E本地有没有生成YAML和点表的工具软件，南向和北向分别用什么文件？"
     assert select_skill(q_tool) is None
     assert select_skill("怎么做一套南向点表？").identifier == "point_table"
+
+
+async def test_oam_followup_without_action_verb_routes_and_flags_count_mismatch(
+    client, db_session, monkeypatch
+):
+    main = __import__("support_agent.main", fromlist=["*"])
+    monkeypatch.setattr(main, "recognize_image", lambda _data: "现场设备照片\n待确认")
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None,
+        auth_enabled=False,
+        privacy_routing_enabled=True,
+        allow_remote_llm=False,
+    )
+    try:
+        r1 = await client.post(
+            "/input",
+            data={"message": "按安徽点表帮我做一下数采E tar.gz 包"},
+            files=[("files", ("site.png", b"png", "image/png"))],
+        )
+        assert r1.status_code == 200
+        sid = r1.json()["chat"]["session_id"]
+        assert r1.json()["chat"]["skill_id"] == "oam_pack"
+
+        r2 = await client.post(
+            "/input",
+            data={
+                "session_id": sid,
+                "message": "型号阳光 容量1台20 1台400 1台50 6台1000 6台1100 通信地址1-12",
+            },
+        )
+        assert r2.status_code == 200
+        chat2 = r2.json()["chat"]
+        assert chat2["skill_id"] == "oam_pack"
+        assert "15 台" in chat2["answer"]
+        assert "12 个地址" in chat2["answer"]
+
+        r3 = await client.post(
+            "/input",
+            data={
+                "session_id": sid,
+                "message": "型号阳光 容量1台20 1台400 1台50 3台1000 6台1100 通信地址1-12",
+            },
+        )
+        assert r3.status_code == 200
+        chat3 = r3.json()["chat"]
+        assert chat3["skill_id"] == "oam_pack"
+        assert "已识别南向设备 12 台" in chat3["answer"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_oam_grouped_device_spec_validates_and_expands():
+    from support_agent.services.oam_pack import extract_device_plan
+
+    plan = await extract_device_plan(
+        prompt="型号阳光 容量1台20 1台400 1台50 3台1000 6台1100 通信地址1-12",
+        image_texts=[],
+        device_table_files=[],
+        base_devices=[],
+        base_algo_exists=False,
+    )
+    assert len(plan.devices) == 12
+    assert [d.address for d in plan.devices] == list(range(1, 13))
+    assert [d.power_kw for d in plan.devices] == [20.0, 400.0, 50.0] + [1000.0] * 3 + [1100.0] * 6
+    assert all(d.model_hint == "阳光" for d in plan.devices)
+
+    with pytest.raises(ValueError, match="总台数与容量分组明细不一致"):
+        await extract_device_plan(
+            prompt="共12台 型号阳光 容量1台20 1台400 1台50 6台1000 6台1100",
+            image_texts=[],
+            device_table_files=[],
+            base_devices=[],
+            base_algo_exists=False,
+        )
+
+
+async def test_oam_falls_back_to_remote_deepseek_when_local_missing_and_unrestricted(
+    client, db_session, monkeypatch
+):
+    main = __import__("support_agent.main", fromlist=["*"])
+    monkeypatch.setattr(main, "recognize_image", lambda _data: "未知格式截图\n设备清单待解析")
+    called_with_local: list[bool] = []
+
+    async def fake_extract_oam(self, system_prompt: str, user_text: str):
+        called_with_local.append(self.local)
+        return {
+            "devices": [
+                {"order": 1, "name": "NB01", "address": 1, "power_kw": 100, "model": "SG100CX"}
+            ],
+            "target_count": 1,
+        }
+
+    monkeypatch.setattr(OpenAICompatibleClient, "extract_oam_json", fake_extract_oam)
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None,
+        auth_enabled=False,
+        privacy_routing_enabled=True,
+        allow_remote_llm=True,
+        approved_remote_payloads=None,
+        auto_public_chat=False,
+        llm_base_url="https://api.deepseek.com",
+        llm_api_key="fake-ds",
+        llm_model="deepseek-v4-flash",
+        local_llm_base_url=None,
+        local_llm_model=None,
+    )
+    try:
+        res = await client.post(
+            "/input",
+            data={"message": "按这张数采E现场截图先提取资料"},
+            files=[("files", ("site_cap.png", b"png", "image/png"))],
+        )
+        assert res.status_code == 200
+        assert called_with_local == [False]
+        assert "已识别南向设备 1 台" in res.json()["chat"]["answer"]
+    finally:
+        app.dependency_overrides.clear()

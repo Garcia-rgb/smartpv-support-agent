@@ -109,6 +109,7 @@ from .services.backups import archive_source
 from .services.business_skills import SKILLS, select_skill
 from .services.cache import close_store, get_rate_limiter, get_store
 from .services.evaluation import describe_model, run_evaluation, summarize_layers
+from .services.general_questions import general_question
 from .services.input_routing import is_quiz
 from .services.issue_input import prepare_screenshot_question
 from .services.knowledge_access import readable_chunk_clause, require_readable_history
@@ -687,6 +688,15 @@ OAM_FOLLOWUP_PATTERN = re.compile(
     r"|(?:确认|同意|允许).{0,10}(?:跳过|联调|目标底包|目标设备)"
     r"|生成联调包|导出\s*点表\s*ZIP|点表\s*ZIP|点表包"
 )
+OAM_DEVICE_INFO_PATTERN = re.compile(
+    r"(?i)(?:型号|品牌|容量|逆变器|设备清单|通[讯信]地址)"
+    r"|\d+\s*[台个]\s*(?:\d+(?:\.\d+)?\s*(?:kW|千瓦)?|阳光|阳关|华为|固德威|锦浪|古瑞瓦特|上能|逆变器)"
+    r"|地址\s*(?:为|是|:|：)?\s*\d{1,3}\s*[-~～到至]\s*\d{1,3}"
+    r"|\b(?:ESN|SN)\s*[:：=]?\s*[A-Z0-9_-]{4,}"
+)
+_OAM_TOPIC_SWITCH_RE = re.compile(
+    r"新问题|换个问题|另一个问题|不说这个|你是什么模型|你是谁"
+)
 _OAM_POINT_ZIP_RE = re.compile(r"点表包|仅点表|点表\s*ZIP|导出\s*ZIP|点表移植", re.IGNORECASE)
 _OAM_CANDIDATE_RE = re.compile(r"候选|先核对|先检查|不确定|是不是目标|确认是不是")
 _OAM_EXPLICIT_ACTION_RE = re.compile(
@@ -807,10 +817,25 @@ async def process_unified_input(
     image_texts: list[str] = []
 
     oam_ctx = await db.get(OamSessionContext, session_id) if session_id else None
+    oam_waiting_devices = bool(
+        oam_ctx is not None
+        and not (isinstance(oam_ctx.last_plan, dict) and oam_ctx.last_plan.get("devices"))
+    )
     is_oam_followup = bool(
         oam_ctx is not None
         and not pack_uploads
-        and (bool(image_uploads) or bool(OAM_FOLLOWUP_PATTERN.search(prompt)))
+        and (
+            bool(image_uploads)
+            or bool(OAM_FOLLOWUP_PATTERN.search(prompt))
+            or (
+                prompt
+                and not _OAM_TOPIC_SWITCH_RE.search(prompt)
+                and (
+                    bool(OAM_DEVICE_INFO_PATTERN.search(prompt))
+                    or (oam_waiting_devices and general_question(prompt) is None)
+                )
+            )
+        )
     )
     prompt_skill = select_skill(prompt) if prompt else None
     is_oam_request = (
@@ -1130,12 +1155,21 @@ async def _process_oam_pack_turn(
             message_id=user_msg.id, position=pos, content_type=upload.content_type, data=data
         ))
 
-    # Strict local-only model extractor: NEVER route OAM data to DeepSeek or any remote LLM.
-    llm_extractor = (
-        OpenAICompatibleClient(settings, local=True).extract_oam_json
-        if settings.local_llm_enabled
-        else None
-    )
+    # Local model extractor is preferred; fallback to remote DeepSeek only when local is unconfigured
+    # and strict approval / auto-public privacy isolation is not active.
+    if settings.local_llm_enabled:
+        llm_extractor = OpenAICompatibleClient(settings, local=True).extract_oam_json
+        llm_extractor_location = "local"
+    elif (
+        settings.llm_enabled
+        and not settings.auto_public_chat
+        and settings.approved_remote_payloads is None
+    ):
+        llm_extractor = OpenAICompatibleClient(settings, local=False).extract_oam_json
+        llm_extractor_location = "remote"
+    else:
+        llm_extractor = None
+        llm_extractor_location = "none"
 
     previous_plan = (
         DevicePlan.from_dict(oam_ctx.last_plan)
@@ -1221,17 +1255,24 @@ async def _process_oam_pack_turn(
                 extracted_desc = f"；已识别南向设备 {len(partial_plan.devices)} 台"
             except ValueError as exc:
                 oam_ctx.last_plan = {**(oam_ctx.last_plan or {}), "_meta": prev_meta}
-                if image_texts and not stored_models and not north_files:
+                err_msg = str(exc)
+                is_validation_conflict = "未能识别到南向设备列表" not in err_msg
+                if is_validation_conflict or (image_texts and not stored_models and not north_files):
+                    reply_err = (
+                        f"设备参数核对未通过：{err_msg}"
+                        if is_validation_conflict
+                        else (
+                            f"已接收图片但未能完整解析设备表（{err_msg}）。"
+                            "请补充清晰的设备清单/型号表 `.xlsx`，"
+                            "以及目标设备的 `OAM_backup_*.tar.gz` 底包（或回复「导出点表 ZIP」）。"
+                        )
+                    )
                     return await _oam_clarification_response(
                         db=db,
                         session_id=session_id,
                         user_msg_id=user_msg.id,
                         recognized=recognized,
-                        answer=(
-                            f"已接收图片但未能完整解析设备表（{exc}）。"
-                            "请补充清晰的设备清单/型号表 `.xlsx`，"
-                            "以及目标设备的 `OAM_backup_*.tar.gz` 底包（或回复「导出点表 ZIP」）。"
-                        ),
+                        answer=reply_err,
                         identity=identity,
                         mode="consultation",
                         model_location=model_loc,

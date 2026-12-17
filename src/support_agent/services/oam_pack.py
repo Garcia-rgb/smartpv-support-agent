@@ -835,6 +835,98 @@ def _parse_text_and_ocr_devices(combined_text: str) -> list[dict[str, Any]]:
                 "model": m_mod.group(1) if m_mod else None,
             }
         )
+    if devices:
+        return devices
+
+    # Case 4: Grouped capacity specs like "型号阳光 容量1台20 1台400 1台50 6台1000 6台1100 通信地址1-12"
+    grouped = _parse_grouped_device_spec(text)
+    if grouped:
+        return grouped
+    return devices
+
+
+def _parse_grouped_device_spec(text: str) -> list[dict[str, Any]]:
+    """Parse grouped count+capacity expressions and validate count vs. address span."""
+    group_pat = re.compile(
+        r"(?<![第#＃\d.])(\d{1,2})\s*[台个]\s*(\d+(?:\.\d+)?)\s*(?:kW|kw|KW|千瓦)?(?!\s*[-~～])"
+    )
+    groups: list[tuple[int, float]] = []
+    for m in group_pat.finditer(text):
+        cnt = int(m.group(1))
+        kw = float(m.group(2))
+        if 1 <= cnt <= 80 and 1.0 <= kw <= 10000.0:
+            groups.append((cnt, kw))
+    if not groups:
+        return []
+
+    total_grouped = sum(cnt for cnt, _ in groups)
+    if not 1 <= total_grouped <= 80:
+        return []
+
+    def _fmt_kw(val: float) -> str:
+        return str(int(val)) if val.is_integer() else f"{val:g}"
+
+    detail = "、".join(f"{_fmt_kw(kw)}kW×{cnt}" for cnt, kw in groups)
+
+    # Check explicit total count statement if any (excluding the group patterns themselves)
+    stripped_groups = group_pat.sub(" ", text)
+    m_total = re.search(
+        r"(?:共|合计|总共|一共|实际(?:就是|有)?)\s*(\d{1,2})\s*[台个]", stripped_groups
+    )
+    if m_total:
+        explicit_total = int(m_total.group(1))
+        if explicit_total != total_grouped:
+            raise ValueError(
+                f"检测到总台数与容量分组明细不一致：文中提到 {explicit_total} 台，"
+                f"但按容量分组合计为 {total_grouped} 台（{detail}），请核对后再继续。"
+            )
+
+    # Check address span consistency if provided
+    start_addr: int | None = None
+    m_addr_range = re.search(
+        r"(?:通[讯信]地址|Modbus地址|地址)\s*(?:为|是|:|：)?\s*(\d{1,3})\s*[-~～到至]\s*(\d{1,3})",
+        text,
+        re.I,
+    )
+    if m_addr_range:
+        s_a = int(m_addr_range.group(1))
+        e_a = int(m_addr_range.group(2))
+        if not (1 <= s_a <= e_a <= 247):
+            raise ValueError(f"通信地址范围 {s_a}-{e_a} 超出有效范围（1–247）")
+        addr_count = e_a - s_a + 1
+        if addr_count != total_grouped:
+            raise ValueError(
+                f"检测到设备台数与通信地址范围不一致：按容量分组共 {total_grouped} 台（{detail}），"
+                f"但通信地址 {s_a}-{e_a} 覆盖 {addr_count} 个地址，请核对实际台数与地址分配后再继续。"
+            )
+        start_addr = s_a
+
+    m_mod = re.search(
+        r"(?i)(?<![A-Za-z0-9])((?:SG|SUN2000|JDZGL|GW|GCI)[A-Z0-9._-]{2,24})(?![A-Za-z0-9])",
+        text,
+    )
+    model_hint = m_mod.group(1) if m_mod else ""
+    if not model_hint:
+        m_brand = re.search(r"(阳光|阳关|Sungrow|华为|固德威|锦浪|古瑞瓦特|上能)", text, re.I)
+        if m_brand:
+            b = m_brand.group(1)
+            model_hint = "阳光" if b in {"阳光", "阳关"} else b
+
+    devices: list[dict[str, Any]] = []
+    idx = 0
+    for cnt, kw in groups:
+        for _ in range(cnt):
+            idx += 1
+            row: dict[str, Any] = {
+                "order": idx,
+                "name": f"NB{idx:02d}",
+                "power_kw": kw,
+            }
+            if model_hint:
+                row["model"] = model_hint
+            if start_addr is not None:
+                row["address"] = start_addr + idx - 1
+            devices.append(row)
     return devices
 
 
@@ -1047,7 +1139,8 @@ async def extract_device_plan(
         else:
             llm_data = _validate_llm_device_payload(raw_payload)
         if llm_data is not None:
-            llm_model_location = "local"
+            owner = getattr(llm_extractor, "__self__", None)
+            llm_model_location = "local" if getattr(owner, "local", True) else "remote"
             if isinstance(llm_data.get("devices"), list) and llm_data["devices"]:
                 raw_rows = list(llm_data["devices"])
             elif llm_data.get("target_count") is not None:

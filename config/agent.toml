@@ -29,7 +29,7 @@ identity_model_match_bonus = 0.12
 identity_platform_bonus = 0.14
 identity_model_conflict_penalty = 0.12
 identity_brand_match_bonus = 0.04
-identity_brand_conflict_penalty = 0.25
+identity_brand_conflict_penalty = 0.4
 identity_topic_bonus_cap = 0.12
 identity_topic_term_bonus = 0.04
 identity_address_bonus = 0.18
@@ -64,7 +64,7 @@ embedding_max_length = 512  # 向量编码器 token 截断长度，不是大模�
 agent_max_rounds = 5
 llm_temperature = 0.1
 local_llm_max_output_tokens = 384
-llm_max_output_tokens = 512  # 单次远程生成试点上限
+llm_max_output_tokens = 1536  # 单次远程生成上限
 
 [versions]
 conflict_score_ratio = 0.85

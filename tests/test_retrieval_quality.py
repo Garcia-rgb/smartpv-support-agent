@@ -89,3 +89,13 @@ async def test_original_question_is_preserved_and_citations_match_supplied_evide
     assert question == sent_question
     assert len(result.citations) == len(contexts)
     assert "未明确覆盖所问完整型号" in contexts[0]
+
+
+def test_sungrow_query_penalizes_huawei_and_emits_cross_brand_warning():
+    query = "型号阳光 通信地址1-12怎么设置"
+    huawei_chunk = "华为 SUN2000 逆变器近端连接操作手册，设置-通信配置-RS485_1-通信地址"
+    assert identity_adjustment(query, huawei_chunk) < 0
+    note = applicability_note(query, huawei_chunk)
+    assert "适用性警告" in note
+    assert "阳光" in note
+    assert "华为" in note
