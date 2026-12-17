@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+[PG04-B2.1 R2 独立验收通过](docs/tier2_p0b_pg04_b2_1_review_codex.md)。桌面 PostgreSQL 受管启动与初始化回滚在隔离环境通过。下方保留各轮历史结果。默认桌面仍用原库，下一步为 B2.2 隔离迁移演练。
+
+### 2026-12-17 · 第二梯队 B1-PG04-B2.1-R2（自定义 Docker 上下文空地址防护与初始化五阶段回滚）
+- **自定义 Docker 上下文空地址防护**：在 `src/support_agent/desktop_postgres.py` 将 `_is_local_docker_host` 拆分为默认严格模式（禁止空串/空白/`<no value>`）与仅限环境变量未设置场景的 `allow_empty=True`，新增 `_validate_context_endpoint` 并在 `_validate_local_docker_environment` 中统一覆盖显式 `DOCKER_CONTEXT` 与活动 `docker context show` 路径，由 `initialize_instance`、`ensure_ready` 与 `destroy_managed_instance` 共用，未确认本机端点归属前禁止发起资源变更或清理。
+- **初始化五阶段生命周期与部分登记失败回滚**：在 `src/support_agent/desktop_postgres.py` 引入 `InitStage` 显式区分未创建资源、本地登记写入、Docker 资源创建、数据库迁移与初始化完成五个阶段，改用 `tempfile.NamedTemporaryFile` 写入独立临时文件以消除固定 `.tmp` 目录冲突，并封装脱敏 `DESKTOP_PG_REGISTRY_WRITE_FAILED` 与 `_rollback_local_files`（未创建 Docker 资源时仅精准回滚本次新写入文件，清理失败保留现场并抛 `DesktopCleanupError`，已进入迁移阶段继续禁止盲删）；在 `tests/test_pg_b2_1_desktop_pg.py` 新增 2 组 R2 专项测试（`2 failed -> 2 passed`），定稿后桌面三模块回归 `16 passed, 0 warnings`（`25.13s`，日志存 `.pytest-runs/pg04_b2_1_r2_module.log`），全仓 Ruff `All checks passed!`，宿主机零测试容器与卷残留，详见 [B1-PG04-B2.1 交付报告](docs/tier2_p0b_pg04_b2_1_report.md#6-pg04-b21-r2-局部补修记录2026-12-17)。
+
+[PG04-B2.1 R1 独立复验](docs/tier2_p0b_pg04_b2_1_review_codex.md)。路径、关闭竞态和原初始化反例通过。上下文端点为空、登记文件写入失败两项待修，暂不切换桌面。
+
+### 2026-12-17 · 第二梯队 B1-PG04-B2.1-R1（每用户 Docker 路径、初始化回滚与关闭竞态修复）
+- **每用户 Docker 路径发现与预检/回滚加固**：在 `src/support_agent/desktop_postgres.py` 补齐 `%LocalAppData%\Programs\DockerDesktop\` CLI 与桌面端路径发现；`context show` 与预检 `volume ls`/`ps -a` 查询失败一律中止且不生成占位清单；卷创建后立即校验归属标签，进入迁移前失败在回滚核验 `ok=True` 时清除临时清单允许重试，未核实时保留清单并抛出 `DesktopCleanupError`；容器 `docker start` 前响应取消事件。
+- **关闭与重启同步及验证结果**：在 `scripts/start_desktop.py` 增加 `server_lock`、`launch_service_if_running`、`stop_active_service`、阻塞后二次取消校验、`watcher_thread.join` 与重启耗尽脱敏中文提示（`DESKTOP_SERVICE_RESTART_EXHAUSTED`），杜绝关闭窗口后启动新进程与向已关闭日志写入；在 `tests/test_pg_b2_1_desktop_pg.py` 补全 R1-A/B/C 用例并使用事件同步替代固定睡眠，定稿桌面合并回归 `14 passed`（退出码 `0`，耗时 `26.72s`，日志存 `.pytest-runs/pg04_b2_1_r1_module.log`），全仓 Ruff `All checks passed!`，宿主机零测试容器与卷残留，详见 [B1-PG04-B2.1 交付报告](docs/tier2_p0b_pg04_b2_1_report.md#5-pg04-b21-r1-集中返修记录2026-12-17)。
+
+### 2026-12-17 · 第二梯队 B1-PG04-B2.1（桌面 PostgreSQL 自动启动及持久化验证）
+- [Codex 独立验收部分通过](docs/tier2_p0b_pg04_b2_1_review_codex.md)。隔离实例重启与回读通过。每用户 Docker 路径、初始化失败恢复与关闭期间重启待 R1 返修。
+- **桌面受管 PG16 生命周期与安全校验**：新增 `src/support_agent/desktop_postgres.py`（`DesktopPostgresManager`、`DesktopPostgresEndpoint`），在测试隔离入口支持本地 Docker Desktop 自动发现与拉起（不依赖交互终端 `PATH`）、仅限本地引擎/回环端口与 `smartpv.desktop_managed` 归属标签及挂载校验、独立 `scripts/migrate.py` 显式 ONNX 512 维初始化、启动阶段只读 `scripts/check_schema.py` 校验（不执行 DDL），并严格将口令存于独立凭据文件且不写入命令行、日志或就绪文件。
+- **桌面启动器接入与验证结果**：在 `scripts/start_desktop.py` 与 `scripts/desktop_server.py` 增设 `SUPPORT_AGENT_DESKTOP_PG=1` 受管分支（动态获取最新端口注入子进程并屏蔽 `.env`，崩溃重启重解端口，取消或超时阻断后台 API 并呈脱敏中文提示，退出不删持久卷；原默认双击路径保持不变）；新增 `tests/test_pg_b2_1_desktop_pg.py` 覆盖停机自动拉起与真实 `desktop_server.py` 跨重启 512 维向量回读及 6 行验收矩阵；定稿合并回归（`tests/test_desktop_runtime.py`、`tests/test_desktop_startup.py`、`tests/test_pg_b2_1_desktop_pg.py`）`9 passed`（退出码 `0`，耗时 `26.05s`，日志存 `.pytest-runs/pg04_b2_1_module.log`），全仓 Ruff `All checks passed!`，宿主机零测试容器与卷残留，详见 [B1-PG04-B2.1 交付报告](docs/tier2_p0b_pg04_b2_1_report.md)。
+
 [PG04-B1 R1 独立验收通过](docs/tier2_p0b_pg04_b1_review_codex.md)。doctor 在无效数据库配置下仍完成缓存检查与汇总，数据库诊断不回显连接串。默认后端未切换。
 
 - 2026-12-17 客户端、登录页、对话页和助手自我介绍统一使用「SmartPV 光伏助手」。新会话欢迎区仅保留标题，输入框提示不变。

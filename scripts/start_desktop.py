@@ -49,7 +49,7 @@ def ready_version(url: str, instance: str | None = None) -> str | None:
         return None
 
 
-def main() -> int:
+def main(pg_manager=None) -> int:
     began = time.monotonic()
     DATA_ROOT.mkdir(parents=True, exist_ok=True)
     os.chdir(DATA_ROOT)
@@ -88,10 +88,15 @@ def main() -> int:
 
     window.events.loaded += loaded
     stopping = threading.Event()
+    server_lock = threading.Lock()
     server = None
     url = None
     port = None
+    pg_endpoint = None
     launch_token = secrets.token_hex(16)
+    use_managed_pg = (pg_manager is not None) or (
+        os.environ.get("SUPPORT_AGENT_DESKTOP_PG") == "1"
+    )
     (DATA_ROOT / ".logs").mkdir(parents=True, exist_ok=True)
     service_log = (DATA_ROOT / ".logs/desktop-service.log").open("a", encoding="utf-8")
 
@@ -102,14 +107,24 @@ def main() -> int:
     except FileNotFoundError:
         initial_activation = None
 
-    def stage(value):
-        print(f"Desktop startup: {value} ({time.monotonic() - began:.1f}s)", flush=True)
-        (profile.parent / "startup.json").write_text(json.dumps({
-            "version": __version__, "pid": os.getpid(), "stage": value,
+    def stage(value, *, error_code: str | None = None, message: str | None = None):
+        if not service_log.closed:
+            print(f"Desktop startup: {value} ({time.monotonic() - began:.1f}s)", flush=True)
+        payload = {
+            "version": __version__,
+            "pid": os.getpid(),
+            "stage": value,
             "elapsed_seconds": round(time.monotonic() - began, 2),
-        }), encoding="utf-8")
+        }
+        if error_code:
+            payload["error_code"] = error_code
+        if message:
+            payload["message"] = message
+        (profile.parent / "startup.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
 
-    def launch_service():
+    def launch_service(endpoint=None):
         interpreter = Path(sys.executable)
         if interpreter.name.lower() == "pythonw.exe":
             interpreter = interpreter.with_name("python.exe")
@@ -119,14 +134,58 @@ def main() -> int:
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONNOUSERSITE"] = "1"
         env.pop("PYTHONHOME", None)
+        if endpoint is not None:
+            env["SUPPORT_AGENT_DESKTOP_PG"] = "1"
+            env["DATABASE_URL"] = endpoint.render_url()
+            env["AUTO_CREATE_SCHEMA"] = "false"
+            env["EMBEDDING_BACKEND"] = endpoint.embedding_backend
+            env["EMBEDDING_DIMENSION"] = str(endpoint.embedding_dimension)
         return subprocess.Popen([
             str(interpreter), "-u", str(ROOT / "scripts/desktop_server.py"),
             "--port", str(port), "--token", launch_token, "--parent", str(os.getpid()),
         ], cwd=DATA_ROOT, env=env, stdout=service_log, stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
 
+    def launch_service_if_running(endpoint=None):
+        nonlocal server
+        with server_lock:
+            if stopping.is_set() or service_log.closed:
+                return None
+            proc = launch_service(endpoint)
+            server = proc
+            return proc
+
+    def stop_active_service() -> None:
+        with server_lock:
+            proc = server
+        if proc is None:
+            return
+        (profile.parent / "service-stop.request").write_text(launch_token, encoding="ascii")
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+    def _active_pg_manager():
+        if pg_manager is not None:
+            return pg_manager
+        from support_agent.desktop_postgres import DesktopPostgresManager
+
+        return DesktopPostgresManager(DATA_ROOT)
+
+    def _resolve_pg_endpoint():
+        mgr = _active_pg_manager()
+        raw_dim = os.environ.get("EMBEDDING_DIMENSION")
+        dim = int(raw_dim) if (raw_dim and raw_dim.isdigit()) else None
+        return mgr.ensure_ready(
+            embedding_backend=os.environ.get("EMBEDDING_BACKEND"),
+            embedding_dimension=dim,
+            cancel_event=stopping,
+        )
+
     def initialize():
-        nonlocal server, url, port
+        nonlocal server, url, port, pg_endpoint
         try:
             # pythonw can inherit a hidden startup flag from a batch launcher.
             # Restore/show explicitly so the first launch is visible as well.
@@ -135,19 +194,28 @@ def main() -> int:
 
             if stopping.is_set():
                 return
+            if use_managed_pg:
+                stage("preparing_database")
+                pg_endpoint = _resolve_pg_endpoint()
+                if stopping.is_set():
+                    return
             port = pick_port()
             if reachable(HOST, port):
                 raise RuntimeError("本机服务端口均被占用，请关闭旧启动窗口后重试。")
             target = f"http://{HOST}:{port}"
-            server = launch_service()
+            if stopping.is_set():
+                return
+            current_server = launch_service_if_running(pg_endpoint)
+            if current_server is None or stopping.is_set():
+                return
             stage("waiting_service")
             deadline = time.monotonic() + 180
             while not stopping.is_set():
-                if server.poll() is not None or time.monotonic() > deadline:
+                if current_server.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("本机服务启动失败，请查看 .logs/desktop-service.log。")
                 try:
                     state = json.loads((profile.parent / "service-ready.json").read_text("utf-8"))
-                    owned = state["token"] == launch_token and state["pid"] == server.pid
+                    owned = state["token"] == launch_token and state["pid"] == current_server.pid
                     if owned and ready_version(target, state["instance"]) == __version__:
                         break
                 except (OSError, ValueError, KeyError):
@@ -157,12 +225,30 @@ def main() -> int:
                 url = target
                 stage("loading_page")
                 window.load_url(target + "/?v=" + __version__)
-        except Exception:
+        except Exception as exc:
             import traceback
 
-            print(traceback.format_exc(), flush=True)
+            from support_agent.desktop_postgres import DesktopPostgresError
+
+            if isinstance(exc, DesktopPostgresError):
+                if not service_log.closed:
+                    print(f"Desktop database error [{exc.code}]: {exc.user_message}", flush=True)
+                stage("failed", error_code=exc.code, message=exc.user_message)
+                if not stopping.is_set():
+                    window.load_html(
+                        '<meta charset="utf-8"><h2>数据库未就绪</h2>'
+                        f'<p>{html.escape(exc.user_message)}</p>'
+                        f'<p>错误分类：<code>{html.escape(exc.code)}</code></p>'
+                        "<p>请确认 Docker Desktop 运行正常后关闭窗口并重新打开重试。</p>"
+                    )
+                return
+
+            if not service_log.closed:
+                print(traceback.format_exc(), flush=True)
             stage("failed")
-            if server:
+            with server_lock:
+                has_server = server is not None
+            if has_server:
                 (profile.parent / "service-stop.request").write_text(launch_token, encoding="ascii")
             if not stopping.is_set():
                 window.load_html('<meta charset="utf-8"><h2>启动失败</h2><p>请查看日志：</p><pre>'
@@ -174,8 +260,20 @@ def main() -> int:
 
     window.events.shown += shown
 
+    def _show_restart_exhausted(error_code: str, message: str) -> None:
+        nonlocal url
+        url = None
+        stage("failed", error_code=error_code, message=message)
+        if not stopping.is_set():
+            window.load_html(
+                '<meta charset="utf-8"><h2>本机服务启动失败</h2>'
+                f"<p>{html.escape(message)}</p>"
+                f"<p>错误分类：<code>{html.escape(error_code)}</code></p>"
+                "<p>请关闭窗口后重新打开重试。</p>"
+            )
+
     def watch_service():
-        nonlocal server
+        nonlocal pg_endpoint
         restarts = 0
         activation = initial_activation
         while not stopping.wait(.4):
@@ -190,13 +288,48 @@ def main() -> int:
             except FileNotFoundError:
                 pass
             except Exception as exc:
-                print("Desktop activation failed:", exc, flush=True)
-            if url and server and server.poll() is not None and restarts < 3:
+                if not service_log.closed:
+                    print("Desktop activation failed:", exc, flush=True)
+            with server_lock:
+                active_server = server
+            if url and active_server and active_server.poll() is not None:
+                if restarts >= 3:
+                    _show_restart_exhausted(
+                        "DESKTOP_SERVICE_RESTART_EXHAUSTED",
+                        "本机服务连续重启失败，请关闭窗口后重新打开。",
+                    )
+                    return
                 restarts += 1
-                print("Local service exited; restarting", restarts)
-                server = launch_service()
+                if not service_log.closed:
+                    print("Local service exited; restarting", restarts, flush=True)
+                if use_managed_pg:
+                    try:
+                        refreshed = _resolve_pg_endpoint()
+                    except Exception as exc:
+                        from support_agent.desktop_postgres import DesktopPostgresError
 
-    threading.Thread(target=watch_service, daemon=True).start()
+                        if stopping.is_set() or (
+                            isinstance(exc, DesktopPostgresError)
+                            and exc.code == "DESKTOP_PG_CANCELLED"
+                        ):
+                            return
+                        if not service_log.closed:
+                            print(
+                                "Failed to refresh desktop database endpoint:",
+                                type(exc).__name__,
+                                flush=True,
+                            )
+                        continue
+                    if stopping.is_set():
+                        return
+                    pg_endpoint = refreshed
+                if stopping.is_set():
+                    return
+                if launch_service_if_running(pg_endpoint) is None:
+                    return
+
+    watcher_thread = threading.Thread(target=watch_service, daemon=True)
+    watcher_thread.start()
     try:
         # Authentication and authorization remain in the local API. No Python
         # bridge is exposed to page JavaScript.
@@ -204,13 +337,8 @@ def main() -> int:
                       icon=str(ROOT / "static/app-icon.ico"))
     finally:
         stopping.set()
-        if server:
-            (profile.parent / "service-stop.request").write_text(launch_token, encoding="ascii")
-            try:
-                server.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                server.terminate()
-                server.wait(timeout=5)
+        watcher_thread.join(timeout=5)
+        stop_active_service()
         service_log.close()
     return 0
 
