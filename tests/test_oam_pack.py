@@ -961,6 +961,7 @@ async def test_formal_pack_gates_debug_pack_and_invalidation(client, db_session)
             )
         ]
     )
+    # (c) Unmatched non-control point -> one-step pending-fill debug pack with full unmatched list
     blocked = await client.post(
         "/input",
         data={"message": "按附带北向主站点表出包"},
@@ -973,43 +974,34 @@ async def test_formal_pack_gates_debug_pack_and_invalidation(client, db_session)
     )
     assert blocked.status_code == 200
     b_chat = blocked.json()["chat"]
-    assert b_chat["status"] == "needs_clarification"
-    assert b_chat["package"] is None
+    assert b_chat["status"] == "completed"
+    assert b_chat["package"] is not None
+    assert b_chat["package"]["package_type"] == "oam_debug"
+    assert "_联调_待补点_" in b_chat["package"]["filename"]
     assert "神秘未定义遥测点" in b_chat["answer"]
-    assert (await db_session.scalar(select(func.count()).select_from(OamPackageArtifact))) == 0
+    assert "待手动补齐未匹配点位" in b_chat["answer"]
+    assert (await db_session.scalar(select(func.count()).select_from(OamPackageArtifact))) == 1
 
-    # (d) Confirm skipping non-control points -> generates OAM 联调包
-    dbg = await client.post(
-        "/input",
-        data={"session_id": b_chat["session_id"], "message": "确认跳过以上缺项生成联调包"},
-    )
-    assert dbg.status_code == 200
-    d_chat = dbg.json()["chat"]
-    assert d_chat["status"] == "completed"
-    assert d_chat["package"] is not None
-    assert d_chat["package"]["package_type"] == "oam_debug"
-    assert "_联调_" in d_chat["package"]["filename"]
-
-    # (e) Replacing base backup invalidates prior debug confirmation
+    # (e) Replacing with an unconfirmed candidate backup still enforces target confirmation
     reupload = await client.post(
         "/input",
-        data={"session_id": b_chat["session_id"], "message": "确认跳过以上缺项生成联调包"},
+        data={"session_id": b_chat["session_id"], "message": "先检查一下这个候选新底包是不是目标设备"},
         files=[("files", ("new_base.tar.gz", backup_2, "application/gzip"))],
     )
     assert reupload.status_code == 200
     assert reupload.json()["chat"]["status"] == "needs_clarification"
     assert reupload.json()["chat"]["package"] is None
 
-    # (f1) Unmatched control point (遥控/遥调) -> hard-blocked even with debug confirmation
+    # (f1) Unmatched control point (遥控/遥调) -> one-step pending-fill debug pack listing control items
     north_bad_ctrl = _make_xlsx(
         [
             ("遥测数据点表", [["", "点号", "信号名称"], ["全站", "0", "A相电压"]]),
             ("遥调数据点表", [["", "点号", "信号名称"], ["全站", "0", "不存在的控制遥调点"]]),
         ]
     )
-    ctrl_block = await client.post(
+    ctrl_pack = await client.post(
         "/input",
-        data={"message": "按附带表生成联调包，确认跳过缺项"},
+        data={"message": "按附带表出包"},
         files=[
             ("files", ("base.tar.gz", backup_1, "application/gzip")),
             ("files", ("SUN2000_5.0.xlsx", hw_bytes, "application/octet-stream")),
@@ -1017,10 +1009,14 @@ async def test_formal_pack_gates_debug_pack_and_invalidation(client, db_session)
             ("files", ("devices.xlsx", dev_table, "application/octet-stream")),
         ],
     )
-    assert ctrl_block.status_code == 200
-    assert ctrl_block.json()["chat"]["status"] == "needs_clarification"
-    assert ctrl_block.json()["chat"]["package"] is None
-    assert "控制类未匹配" in ctrl_block.json()["chat"]["answer"]
+    assert ctrl_pack.status_code == 200
+    ctrl_chat = ctrl_pack.json()["chat"]
+    assert ctrl_chat["status"] == "completed"
+    assert ctrl_chat["package"] is not None
+    assert ctrl_chat["package"]["package_type"] == "oam_debug"
+    assert "_联调_待补点_" in ctrl_chat["package"]["filename"]
+    assert "不存在的控制遥调点" in ctrl_chat["answer"]
+    assert "控制类未匹配点" in ctrl_chat["answer"]
 
     # (f2) Duplicate IOA in same channel -> hard-blocked
     north_dup_ioa = _make_xlsx(
@@ -1397,3 +1393,48 @@ async def test_switching_from_sungrow_to_huawei_ranges_matches_sun2000_not_sg():
     assert res.tar_bytes
     assert "SUN2000" in res.reply_markdown
     assert "SG33" not in res.reply_markdown
+
+
+async def test_chizhou_12_huawei_one_step_pending_pack_and_station_ctrl_aliases():
+    from pathlib import Path
+    from support_agent.services.oam_models import scan_model_library
+    from support_agent.services.oam_pack import (
+        DevicePlan,
+        PlannedDevice,
+        build_oam_package,
+    )
+
+    kb_models = list(scan_model_library(Path("knowledge_base")).values())
+    north_path = Path("knowledge_base/数采E/北向主站点表样例/池州380V光伏北向点表-104地址版.xlsx")
+    devs = [
+        PlannedDevice(
+            order=i,
+            name=f"NB{i:02d}",
+            address=i,
+            esn=f"NB{i:02d}",
+            esn_assumed=True,
+            address_assumed=False,
+            power_kw=60.0 if i <= 4 else 110.0,
+            model_hint="华为",
+        )
+        for i in range(1, 13)
+    ]
+    res = build_oam_package(
+        base_backup_name="sample.tar.gz",
+        base_backup_bytes=_sample_oam_backup_tar(),
+        plan=DevicePlan(devices=devs),
+        uploaded_models=[],
+        kb_models=kb_models,
+        north_files=[(north_path.name, north_path.read_bytes())],
+        prompt="华为",
+    )
+    assert not res.blocked
+    assert res.delivery_type == "oam_debug"
+    assert "_OAM_联调_待补点_" in res.filename
+    assert res.tar_bytes
+    unmatched_names = {u["signal_name"] for u in res.unmatched_details}
+    # 1# prefixed station AGC/AVC control points are now auto-matched
+    for auto_matched in ("1#AVC投退动作", "1#AGC投退动作", "1#电压目标值", "1#无功目标值", "1#有功目标值"):
+        assert auto_matched not in unmatched_names
+    assert "待手动补齐未匹配点位" in res.reply_markdown
+    assert "控制类未匹配点" in res.reply_markdown

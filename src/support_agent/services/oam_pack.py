@@ -79,7 +79,9 @@ FIXED_LOCAL_MAP: dict[str, dict[str, int]] = {
     },
     "遥控": {
         "AGC投退": 64501,
+        "AGC投退动作": 64501,
         "AVC投退": 64503,
+        "AVC投退动作": 64503,
         "AVC电压模式投退": 64515,
         "AVC无功模式投退": 64514,
     },
@@ -87,10 +89,13 @@ FIXED_LOCAL_MAP: dict[str, dict[str, int]] = {
         "有功功率控制指令#PLC": 64605,
         "有功功率控制指令": 64605,
         "有功目标指令值": 64605,
+        "有功目标值": 64605,
         "无功目标指令值": 64615,
         "无功功率控制指令": 64615,
+        "无功目标值": 64615,
         "电压目标指令值": 64606,
         "电压控制指令": 64606,
+        "电压目标值": 64606,
     },
 }
 
@@ -2006,9 +2011,10 @@ def _match_north_row(
     if name in {"AGC增闭锁状态", "AVC增闭锁状态"} and "减闭锁" in norm_signal(status_desc):
         name = name.replace("增闭锁", "减闭锁")
 
-    # 1. Fixed AGVC local station points (64001..64615)
+    # 1. Fixed AGVC local station points (64001..64615), allowing station prefixes like "1#"
+    station_name = re.sub(r"^(?:#?\d+#)\s*", "", name) if "逆变器" not in name else name
     for key, addr in FIXED_LOCAL_MAP.get(kind, {}).items():
-        if norm_signal(key) == name:
+        if norm_signal(key) in {name, station_name}:
             u = norm_signal(units)
             gain = Decimal("1000") if u in {"MW", "MVar", "MVAR"} else Decimal("1")
             return (255, addr, gain, None)
@@ -2857,21 +2863,24 @@ def _format_unmatched_markdown(
     *,
     blocked_for_formal: bool,
 ) -> str:
-    header = (
-        "**正式还原包已阻断生成**（存在未匹配北向点位，未写入任何正式包制品）："
-        if blocked_for_formal
-        else "- **已跳过的非控制类未匹配点清单（联调包）**："
-    )
-    lines = [header, ""]
-    for item in unmatched_details[:30]:
-        ioa_part = f"IOA `{item['ioa']}` " if item.get("ioa") else ""
-        lines.append(
-            f"- [{item['channel']}] {ioa_part}**{item['signal_name']}** "
-            f"（{item['point_type']}）：{item['reason']}"
-        )
-    if len(unmatched_details) > 30:
-        lines.append(f"- …… 其余 {len(unmatched_details) - 30} 项已省略")
+    control_items = [u for u in unmatched_details if u.get("is_control")]
+    non_control_items = [u for u in unmatched_details if not u.get("is_control")]
+
+    def _fmt_items(items: list[dict[str, Any]], limit: int = 30) -> list[str]:
+        out: list[str] = []
+        for item in items[:limit]:
+            ioa_part = f"IOA `{item['ioa']}` " if item.get("ioa") else ""
+            out.append(
+                f"- [{item['channel']}] {ioa_part}**{item['signal_name']}** "
+                f"（{item['point_type']}）：{item['reason']}"
+            )
+        if len(items) > limit:
+            out.append(f"- …… 其余 {len(items) - limit} 项已省略")
+        return out
+
     if blocked_for_formal:
+        lines = ["**正式还原包已阻断生成**（存在未匹配北向点位，未写入任何正式包制品）：", ""]
+        lines.extend(_fmt_items(unmatched_details))
         lines += [
             "",
             "**下一步处理方式（二选一）**：",
@@ -2879,6 +2888,24 @@ def _format_unmatched_markdown(
             "2. 若确认这些遥测/遥信缺项可先跳过用于现场测试，"
             "请回复 **「确认跳过以上缺项生成联调包」**。",
         ]
+        return "\n".join(lines)
+
+    lines = [
+        f"- **待手动补齐未匹配点位（共 {len(unmatched_details)} 项，其余已匹配点位及设备配置已全部写入包内）**：",
+        "  请通过 ETH2 导入上位机后，对照以下清单手动检查并补充：",
+    ]
+    if control_items:
+        lines.append("")
+        lines.append(
+            f"  **① 控制类未匹配点（遥控/遥调，共 {len(control_items)} 项，务必在上位机核对补齐）**："
+        )
+        lines.extend("  " + ln for ln in _fmt_items(control_items, limit=40))
+    if non_control_items:
+        lines.append("")
+        lines.append(
+            f"  **② 非控制类未匹配点（遥测/遥信，共 {len(non_control_items)} 项）**："
+        )
+        lines.extend("  " + ln for ln in _fmt_items(non_control_items, limit=30))
     return "\n".join(lines)
 
 
@@ -3019,51 +3046,13 @@ def build_oam_package(
             )
             changes.update(algo_changes)
 
-    control_unmatched = [u for u in unmatched_details if u.get("is_control")]
-    if control_unmatched:
-        preview = "、".join(
-            f"IOA {u['ioa']} {u['signal_name']}（{u['point_type']}）" for u in control_unmatched[:6]
-        )
-        raise ValueError(f"存在控制类未匹配点位，正式包和联调包均已阻断：{preview}")
-
     sig = unmatched_signature(unmatched_details) if unmatched_details else ""
     model_counts = Counter(m.source_name for m in models_by_order.values())
-    if unmatched_details:
-        debug_confirmed = (
-            delivery_mode == "oam_debug"
-            and allow_debug_skip
-            and (expected_unmatched_sig is None or expected_unmatched_sig == sig)
-        )
-        if not debug_confirmed:
-            summary = {
-                "delivery_type": "oam_formal",
-                "logger_esn": logger_esn,
-                "south_devices": len(plan.devices),
-                "models": dict(model_counts),
-                "north_counts": north_counts,
-                "total_capacity_kw": algo_cap_kw,
-                "unmapped_count": len(unmatched_details),
-                "unmatched_signature": sig,
-            }
-            return BuildOamResult(
-                filename="",
-                tar_bytes=b"",
-                reply_markdown=_format_unmatched_markdown(
-                    unmatched_details, blocked_for_formal=True
-                ),
-                summary=summary,
-                plan=plan,
-                delivery_type="oam_formal",
-                blocked=True,
-                unmatched_details=unmatched_details,
-                unmatched_signature=sig,
-            )
-
     actual_delivery = "oam_debug" if unmatched_details else "oam_formal"
     out_bytes = write_and_verify_oam_tar(base_backup_bytes, changes)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     stem = re.sub(r"\.tar\.gz$|\.tgz$", "", Path(base_backup_name).name, flags=re.I)
-    tag_label = "OAM_联调" if actual_delivery == "oam_debug" else "OAM"
+    tag_label = "OAM_联调_待补点" if actual_delivery == "oam_debug" else "OAM"
     out_filename = f"{stem}_{len(plan.devices)}台_{tag_label}_{ts}.tar.gz"
 
     model_summary = "、".join(f"{name} × {cnt}台" for name, cnt in model_counts.items())
@@ -3074,7 +3063,7 @@ def build_oam_package(
     )
     north_src = "依据上传北向点表重映射" if north_files else "沿用站级点并更新逆变器与合成公式"
     addr_range = f"{plan.devices[0].address}–{plan.devices[-1].address}"
-    title_prefix = "【OAM 联调包】" if actual_delivery == "oam_debug" else "【OAM 正式还原包】"
+    title_prefix = "【OAM 待补点联调包】" if actual_delivery == "oam_debug" else "【OAM 正式还原包】"
     size_kb = len(out_bytes) / 1024
     lines = [
         f"{title_prefix}已生成并完成离线回读校验：**{out_filename}**（{size_kb:.1f} KB）。",
@@ -3102,7 +3091,11 @@ def build_oam_package(
 
     summary = {
         "delivery_type": actual_delivery,
-        "label": "OAM 联调包" if actual_delivery == "oam_debug" else "OAM 正式还原包",
+        "label": (
+            "OAM 待补点联调包（请导入上位机手动补齐未匹配点）"
+            if actual_delivery == "oam_debug"
+            else "OAM 正式还原包"
+        ),
         "logger_esn": logger_esn,
         "south_devices": len(plan.devices),
         "models": dict(model_counts),
