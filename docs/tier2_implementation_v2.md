@@ -1,6 +1,6 @@
 # SmartPV 技术支持助手｜第二梯队实施方案 V2.0
 
-> 2026-12-17 进展。开发、测试与部署目标统一 PostgreSQL。[B1-PG01 已通过](tier2_p0b_pg01_review_codex.md)，B1 尚未完成。[PG02 已通过](tier2_p0b_pg02_final_review_codex.md)，[PG03 隔离恢复通过](tier2_p0b_pg03_review_codex.md)。[PG04-A 测试隔离已通过](tier2_p0b_pg04_a_review_codex.md)，[PG04-B1 已通过](tier2_p0b_pg04_b1_review_codex.md)，下一步评审 [PG04-B2](tier2_p0b_pg04.md) 开发与部署入口。下文冲突部分保留为历史。
+> 2026-12-17 进展。开发、测试与部署目标统一 PostgreSQL。[B1-PG01 已通过](tier2_p0b_pg01_review_codex.md)，B1 尚未完成。[PG02 已通过](tier2_p0b_pg02_final_review_codex.md)，[PG03 隔离恢复通过](tier2_p0b_pg03_review_codex.md)。[PG04-A 测试隔离已通过](tier2_p0b_pg04_a_review_codex.md)，[PG04-B1 已通过](tier2_p0b_pg04_b1_review_codex.md)，[PG04-B2](tier2_p0b_pg04_b2.md) 覆盖开发、部署与桌面一键启动及历史迁移，当前为隔离验证阶段。下文冲突部分保留为历史。
 
 > 2026-12-15 交付后入口见 [P0-B1 验收交接](handoff_2026-12-15_p0b1.md)。后续设计、拆卡与复验采用 [项目协作流程](agent_workflow.md)。
 

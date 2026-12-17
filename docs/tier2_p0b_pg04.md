@@ -2,7 +2,7 @@
 
 2026-12-16 · v1.20.0 / c42a0d7 · [协作方式](agent_workflow.md) · [阶段计划](tier2_implementation_v2.md) · [PG03 验收](tier2_p0b_pg03_review_codex.md)
 
-[PG04-A 已通过](tier2_p0b_pg04_a_review_codex.md)，[PG04-B1 R1 已通过](tier2_p0b_pg04_b1_review_codex.md)。下一步 PG04-B2 先评审桌面 SQLite 兼容与开发、部署配置，尚未切换默认数据库。
+[PG04-A 已通过](tier2_p0b_pg04_a_review_codex.md)，[PG04-B1 R1 已通过](tier2_p0b_pg04_b1_review_codex.md)。[PG04-B2](tier2_p0b_pg04_b2.md) 已确认桌面同步切换 PostgreSQL，先做 B2.1 隔离启动验证。当前用户库尚未切换。
 
 ## PG04-A 历史任务
 
