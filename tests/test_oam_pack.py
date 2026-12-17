@@ -1334,3 +1334,66 @@ async def test_oam_falls_back_to_remote_deepseek_when_local_missing_and_unrestri
         assert "已识别南向设备 1 台" in res.json()["chat"]["answer"]
     finally:
         app.dependency_overrides.clear()
+
+
+async def test_switching_from_sungrow_to_huawei_ranges_matches_sun2000_not_sg():
+    from pathlib import Path
+    from support_agent.services.oam_models import scan_model_library
+    from support_agent.services.oam_pack import (
+        DevicePlan,
+        PlannedDevice,
+        _match_model_for_device,
+        build_point_pack_zip,
+        extract_device_plan,
+    )
+
+    prev_plan = DevicePlan(
+        devices=[
+            PlannedDevice(
+                order=i,
+                name=f"NB{i:02d}",
+                address=i,
+                esn=f"NB{i:02d}",
+                esn_assumed=True,
+                address_assumed=False,
+                power_kw=100.0 if i <= 2 else 110.0,
+                model_hint="阳光",
+            )
+            for i in range(1, 16)
+        ]
+    )
+    plan = await extract_device_plan(
+        prompt="再换一下 北向有这个点表 南向设备换成12台华为逆变器 1-4台是60k 5-12是110k 对应的配置你来适当调整",
+        image_texts=[],
+        device_table_files=[],
+        base_devices=[],
+        base_algo_exists=False,
+        previous_plan=prev_plan,
+    )
+    assert len(plan.devices) == 12
+    assert [d.power_kw for d in plan.devices] == [60.0] * 4 + [110.0] * 8
+    assert all(d.model_hint == "华为" for d in plan.devices)
+
+    kb_models = list(scan_model_library(Path("knowledge_base")).values())
+    for dev in plan.devices:
+        matched = _match_model_for_device(
+            dev,
+            uploaded_models=[],
+            backup_models={},
+            kb_models=kb_models,
+            force_single_uploaded=False,
+        )
+        assert "SUN2000" in matched.name.upper()
+        assert "SG33" not in matched.source_name and "SG100" not in matched.source_name
+
+    north_path = Path("knowledge_base/数采E/北向主站点表样例/池州380V光伏北向点表-104地址版.xlsx")
+    res = build_point_pack_zip(
+        plan=plan,
+        uploaded_models=[],
+        kb_models=kb_models,
+        north_files=[(north_path.name, north_path.read_bytes())],
+        prompt="华为",
+    )
+    assert res.tar_bytes
+    assert "SUN2000" in res.reply_markdown
+    assert "SG33" not in res.reply_markdown

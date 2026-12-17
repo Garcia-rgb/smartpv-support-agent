@@ -756,10 +756,40 @@ def _parse_multiline_ocr_table(lines: list[str]) -> list[dict[str, Any]]:
     return devices
 
 
+def _extract_brand_or_model_hint(text: str) -> str:
+    """Extract an explicit inverter model code or normalized vendor brand from text."""
+    normed = unicodedata_normalize(text)
+    m_mod = re.search(
+        r"(?i)(?<![A-Za-z0-9])((?:SG|SUN2000|JDZGL|GW|GCI)[A-Z0-9._-]{2,24})(?![A-Za-z0-9])",
+        normed,
+    )
+    if m_mod:
+        return m_mod.group(1)
+    m_brand = re.search(
+        r"(阳光|阳关|Sungrow|华为|Huawei|固德威|GoodWe|锦浪|Ginlong|古瑞瓦特|上能)",
+        normed,
+        re.I,
+    )
+    if not m_brand:
+        return ""
+    b = m_brand.group(1)
+    low = b.casefold()
+    if b in {"阳光", "阳关"} or low == "sungrow":
+        return "阳光"
+    if b == "华为" or low == "huawei":
+        return "华为"
+    if b == "固德威" or low == "goodwe":
+        return "固德威"
+    if b == "锦浪" or low == "ginlong":
+        return "锦浪"
+    return b
+
+
 def _parse_text_and_ocr_devices(combined_text: str) -> list[dict[str, Any]]:
     """Deterministic extractor for device tables, ranges, and quantity rows in text/OCR."""
     text = unicodedata_normalize(combined_text)
     devices: list[dict[str, Any]] = []
+    global_model_hint = _extract_brand_or_model_hint(text)
 
     # Case 0: Multi-line OCR device table (e.g. screenshot containing 1NB01..5NB02 rows)
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -767,9 +797,9 @@ def _parse_text_and_ocr_devices(combined_text: str) -> list[dict[str, Any]]:
     if ocr_table:
         return ocr_table
 
-    # Case 1: explicit range expressions like "1-8号150k，9-11号100k"
+    # Case 1: explicit range expressions like "1-8号150k，9-11号100k" or "1-4台是60k 5-12是110k"
     range_matches = re.findall(
-        r"(\d{1,2})\s*[-~到至]\s*(\d{1,2})\s*[号台]\s*(?:(?:为|是|配|用)\s*)?(\d{2,3})\s*[kK][wW]?",
+        r"(\d{1,2})\s*[-~到至]\s*(\d{1,2})\s*(?:[号台]\s*(?:(?:为|是|配|用)\s*)?|(?:为|是|配|用)\s*)(\d{2,4})\s*(?:[kK][wW]?|千瓦)",
         text,
     )
     if range_matches:
@@ -781,7 +811,10 @@ def _parse_text_and_ocr_devices(combined_text: str) -> list[dict[str, Any]]:
                     expanded[idx] = kw_f
         if expanded:
             for idx in sorted(expanded):
-                devices.append({"name": f"NB{idx:02d}", "power_kw": expanded[idx]})
+                row: dict[str, Any] = {"name": f"NB{idx:02d}", "power_kw": expanded[idx]}
+                if global_model_hint:
+                    row["model"] = global_model_hint
+                devices.append(row)
             return devices
 
     # Case 2: Contract/OCR rows with model name + quantity (e.g. "SG20RT 1", "SG100CX ... 6")
@@ -901,16 +934,7 @@ def _parse_grouped_device_spec(text: str) -> list[dict[str, Any]]:
             )
         start_addr = s_a
 
-    m_mod = re.search(
-        r"(?i)(?<![A-Za-z0-9])((?:SG|SUN2000|JDZGL|GW|GCI)[A-Z0-9._-]{2,24})(?![A-Za-z0-9])",
-        text,
-    )
-    model_hint = m_mod.group(1) if m_mod else ""
-    if not model_hint:
-        m_brand = re.search(r"(阳光|阳关|Sungrow|华为|固德威|锦浪|古瑞瓦特|上能)", text, re.I)
-        if m_brand:
-            b = m_brand.group(1)
-            model_hint = "阳光" if b in {"阳光", "阳关"} else b
+    model_hint = _extract_brand_or_model_hint(text)
 
     devices: list[dict[str, Any]] = []
     idx = 0
@@ -1028,6 +1052,8 @@ def _apply_followup_delta(prompt: str, previous_plan: DevicePlan) -> DevicePlan 
     # Adjust total device count up/down
     m_count = re.search(r"(?:改成|改为|换成|增至|增加到|减少到|扩到)\s*(\d{1,2})\s*[台个]", p)
     if m_count and target_idx is None:
+        if _extract_brand_or_model_hint(p):
+            return None
         new_n = int(m_count.group(1))
         if 1 <= new_n <= 80 and new_n != len(devices):
             template = devices[-1]
@@ -1112,16 +1138,38 @@ async def extract_device_plan(
         elif fname.lower().endswith(".csv"):
             raw_rows.extend(_parse_device_rows_from_table(_read_csv_rows(data)))
 
-    # Follow-up edit on existing plan when no new table/image rows provided
-    if not raw_rows and not image_texts and previous_plan is not None:
-        # Check if prompt mentions a brand new count with new specs vs delta edit
+    parsed_text_rows = (
+        _parse_text_and_ocr_devices(combined_text) if (not raw_rows and combined_text) else []
+    )
+    prompt_brand_hint = _extract_brand_or_model_hint(prompt)
+    prev_hints = {
+        norm_signal(d.model_hint).casefold()
+        for d in (previous_plan.devices if previous_plan else [])
+        if d.model_hint
+    }
+    brand_switched = bool(
+        prompt_brand_hint
+        and (
+            re.search(r"换成|改成|替换为|换一下", prompt)
+            or (prev_hints and norm_signal(prompt_brand_hint).casefold() not in prev_hints)
+        )
+    )
+
+    # Follow-up edit on existing plan when no new table/image/text specs or brand switch
+    if (
+        not raw_rows
+        and not parsed_text_rows
+        and not image_texts
+        and previous_plan is not None
+        and not brand_switched
+    ):
         delta = _apply_followup_delta(prompt, previous_plan)
         if delta is not None:
             return delta
 
     # Deterministic OCR / text / table extraction ALWAYS runs first
-    if not raw_rows and combined_text:
-        raw_rows = _parse_text_and_ocr_devices(combined_text)
+    if not raw_rows and parsed_text_rows:
+        raw_rows = parsed_text_rows
 
     # Handle bare count prompts like "修改成15个设备" before touching any model
     m_target_count = re.search(
@@ -1147,11 +1195,7 @@ async def extract_device_plan(
                 target_count = int(llm_data["target_count"])
 
     if not raw_rows and target_count and 1 <= target_count <= 80:
-        m_bare_model = re.search(
-            r"(?i)(?<![A-Za-z0-9])((?:SG|SUN2000|JDZGL|GW|GCI)[A-Z0-9._-]{2,24})(?![A-Za-z0-9])",
-            prompt,
-        )
-        bare_model = m_bare_model.group(1) if m_bare_model else ""
+        bare_model = _extract_brand_or_model_hint(prompt)
         for k in range(1, target_count + 1):
             row: dict[str, Any] = {"order": k, "name": f"NB{k:02d}"}
             if bare_model:
@@ -1421,7 +1465,7 @@ def _match_model_for_device(
             return sub[0]
 
         # 3. Vendor family hints (Sungrow SG*, Huawei SUN2000*, Ginlong JDZGL*)
-        if hint.startswith("sg"):
+        if hint.startswith("sg") or any(k in hint for k in ("阳光", "阳关", "sungrow")):
             sg_pool = [
                 m
                 for m in pool
@@ -1444,8 +1488,17 @@ def _match_model_for_device(
                         return prefer[0]
                 return sg_pool[0]
 
-        if "sun2000" in hint or hint in {"huawei", "华为", "3.0", "5.0"}:
-            hw_pool = [m for m in pool if m.is_huawei]
+        if any(k in hint for k in ("sun2000", "huawei", "华为")) or hint in {"3.0", "5.0"}:
+            hw_pool = [
+                m
+                for m in pool
+                if m.is_huawei
+                and (
+                    "sun2000" in m.name.casefold()
+                    or "sun2000" in m.source_name.casefold()
+                    or m.manufacturer.casefold() in {"huawei", "华为"}
+                )
+            ] or [m for m in pool if m.is_huawei]
             if hw_pool:
                 ver_want = (
                     "3.0"
@@ -1454,10 +1507,29 @@ def _match_model_for_device(
                 )
                 if ver_want:
                     matched = [
+                        m
+                        for m in hw_pool
+                        if (ver_want in m.version or ver_want in m.source_name)
+                        and "精简" not in m.source_name
+                    ] or [
                         m for m in hw_pool if ver_want in m.version or ver_want in m.source_name
                     ]
                     if matched:
                         return matched[0]
+                preferred_3 = [
+                    m
+                    for m in hw_pool
+                    if "3.0" in m.version and "精简" not in m.source_name
+                ]
+                if preferred_3:
+                    return preferred_3[0]
+                preferred_5 = [
+                    m
+                    for m in hw_pool
+                    if "5.0" in m.version and "精简" not in m.source_name
+                ]
+                if preferred_5:
+                    return preferred_5[0]
                 return hw_pool[0]
 
         if "jdzgl" in hint or "bd7" in hint or "锦浪" in hint:
