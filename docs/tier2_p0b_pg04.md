@@ -2,7 +2,7 @@
 
 2026-12-16 · v1.20.0 / c42a0d7 · [协作方式](agent_workflow.md) · [阶段计划](tier2_implementation_v2.md) · [PG03 验收](tier2_p0b_pg03_review_codex.md)
 
-[PG04-A 已通过](tier2_p0b_pg04_a_review_codex.md)，[PG04-B1 R1 已通过](tier2_p0b_pg04_b1_review_codex.md)。[PG04-B2](tier2_p0b_pg04_b2.md) 已确认桌面同步切换 PostgreSQL，[B2.1 隔离启动通过](tier2_p0b_pg04_b2_1_review_codex.md)，下一步 B2.2 迁移与恢复演练。当前用户库尚未切换。
+[PG04-A 已通过](tier2_p0b_pg04_a_review_codex.md)，[PG04-B1 R1 已通过](tier2_p0b_pg04_b1_review_codex.md)。[PG04-B2](tier2_p0b_pg04_b2.md) 已确认桌面同步切换 PostgreSQL，[B2.1 隔离启动通过](tier2_p0b_pg04_b2_1_review_codex.md)，[B2.2 预实验完成，待实现](tier2_p0b_pg04_b2_2.md)。当前用户库尚未切换。
 
 ## PG04-A 历史任务
 
