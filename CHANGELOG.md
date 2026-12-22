@@ -2,7 +2,22 @@
 
 ## [Unreleased]
 
-[PG04-B2.1 R2 独立验收通过](docs/tier2_p0b_pg04_b2_1_review_codex.md)。桌面 PostgreSQL 受管启动与初始化回滚在隔离环境通过。下方保留各轮历史结果。默认桌面仍用原库，下一步为 B2.2 隔离迁移演练。
+### 2026-12-22 · PG04-B2.2 隔离验收通过
+- [R2 独立复验](docs/tier2_p0b_pg04_b2_2_review_codex.md)确认发布前文件变化不会留下正式目录，空库超时可在核验后重试，已提交但响应丢失的目标禁止复用。桌面默认库不变。[B2.3 与 B2.4 合并实施](docs/tier2_p0b_pg04_b2_3_4.md)。
+
+### 2026-12-21 · 第二梯队 B1-PG04-B2.2-R2（恢复五阶段状态机、发布前重扫原子改名与工具异常基线核验）
+- **统一恢复生命周期与原子发布完成点**：在 `src/support_agent/sqlite_pg_migration.py` 新增 `RestoreStage`（`PRECHECK`/`STAGING`/`DB_RESTORING`/`PRE_PUBLISH_VERIFY`/`PUBLISHED`）、`_cleanup_staging_dir` 与 `_verify_db_matches_baseline`；将全部可失败验证（结构/版本、`vector(512)`、实查 18 表行数、`on_before_publish`、暂存目录重扫与目标目录复核）移至原子 `rename` 之前，改名成功即完成点，彻底消除改写暂存文件后误发布正式目录的问题（阻断 A）；目标原为空目录且 `rename` 失败时负责恢复空目录，被第三方占用时保护第三方内容不盲删。
+- **工具异常/非零退出基线核验与验证结果**：统一包裹 `pg_restore` 的抛异常（`TimeoutError`/`DrillStageError` 等）与非零退出分支，脱敏封装为 `PG_RESTORE_TOOL_ERROR`/`PG_RESTORE_FAILED`，仅在完整核验 `template0` 对象基线与 `public_tables == 0` 时清理暂存并允许同库重试；提交后响应丢失、非基线或基线核查失败时立即隔离丢弃目标库（`RESTORE_TARGET_QUARANTINED`），暂存/删库清理失败报 `RESTORE_CLEANUP_UNVERIFIED` 并保留脱敏首因（阻断 B）；在 `tests/test_pg_b2_2_migration_restore.py` 补全 7 组 R2 边界与组合故障测试，定稿全专项 `8 passed in 221.54s`（日志存 `.pytest-runs/pg04_b2_2_r2_module.log`），docstring 微调后 `r2_` 复核 `2 passed in 128.34s`（日志存 `.pytest-runs/pg04_b2_2_r2_post_doc.log`），B2.2 两文件 Ruff `All checks passed!`（全仓仅存既有无关模块 17 项），宿主机容器/卷零残留，详见 [B1-PG04-B2.2 交付报告](docs/tier2_p0b_pg04_b2_2_report.md#7-pg04-b22-r2-集中返修记录2026-12-21)。
+
+### 2026-12-17 · 第二梯队 B1-PG04-B2.2-R1（恢复顺序与隔离保护、批次防篡改、关系/范围预检与业务回读补全）
+- **恢复顺序调整、晚期隔离与防篡改加固**：在 `src/support_agent/sqlite_pg_migration.py` 重构 `restore_backup_batch` 顺序，在 `pg_restore` 之前先校验目标目录可用性并解压校验至私有暂存目录（目录非空失败保持 `template0` `0` 表且原目录不变，同库可重试），恢复提交后实查 18 表存在性与逐表真实行数再原子发布；晚期失败自动隔离并丢弃废弃库（`RESTORE_TARGET_QUARANTINED`）且保留清理未核实原始错误（`RESTORE_CLEANUP_UNVERIFIED`）；`create_backup_batch` 禁止非本轮登记源库与复用已有批次目录并输出独立 `manifest_sha256`，`verify_backup_batch_integrity` 强制校验批次编号、清单摘要、版本/后端/维度/签名与双归档字节并移除 `dump_override_bytes`。
+- **无外键孤儿/严格类型预检、TOCTOU 防护与验证结果**：`preflight_validate_sqlite_snapshot` 新增不依赖 SQLite 外键 DDL 的全量主/唯一/外键关系预检、拒绝 JSON/向量 `NaN`/`Infinity`、拒绝文本/JSON `NUL`（`\x00`）、校验 32 位整型与 IEEE-754 `float32` 范围，`migrate_dataset_to_pg` 脱敏包装驱动异常（`PG_WRITE_FAILED`）且延迟导入保持含毒 `.env` 导入隔离；`scan_kb_directory` / `archive_kb_directory` 补齐 `os.walk` I/O 报错阻断与 ZIP 内外双校验防 TOCTOU；在 `tests/test_pg_b2_2_migration_restore.py` 补全全部 R1 阻断与真实 FastAPI 登录/旧令牌 `401`/同时间消息/权限/防重放用例，定稿专项回归 `7 passed in 196.18s`（日志存 `.pytest-runs/pg04_b2_2_r1_module.log`），B2.2 两文件 Ruff `All checks passed!`（全仓仅存既有无关模块 17 项，未改动 `main.py` 等无关文件），宿主机容器/卷零残留，并记录 `main.py:1627` `get_session` 缺 `Message.id` 次序键供后续处理，详见 [B1-PG04-B2.2 交付报告](docs/tier2_p0b_pg04_b2_2_report.md#6-pg04-b22-r1-集中返修记录2026-12-17)。
+
+### 2026-12-17 · 第二梯队 B1-PG04-B2.2（SQLite 历史数据隔离迁移与 PostgreSQL 独立恢复演练）
+- **只读快照、全量写前预检与单事务 18 表迁移**：新增 `src/support_agent/sqlite_pg_migration.py`（复用 `PgDrillSession` 隔离容器与清理核验，零依赖 `tests/`），实现 `create_sqlite_readonly_snapshot`（WAL 只读 URI `backup`、完整性与外键核查、源库防 stamp 与主文件 SHA-256 不变保护）、`preflight_validate_sqlite_snapshot`（首条写入前阻断缺表/多表/列漂移/孤儿外键/超长文本/非法与重复编码 JSON/非法时间/错维或非有限向量/签名错配/唯一键冲突，统计并全量撤销 `login_sessions`）、`inspect_schema_isolated`（子进程按目标维度校验避免进程内 `384` 维污染）及 `migrate_dataset_to_pg`（写前检查 `vector(512)`、版本一致与 18 表全空，单事务按外键依赖顺序分批写入并在中断后全库回滚归零）。
+- **独立知识库防护、两批原生恢复与验证结果**：实现 `scan_kb_directory` / `archive_kb_directory` / `restore_kb_directory`（拦截符号链接、路径逃逸、ZIP 穿越与混入备份产物）及 `create_backup_batch` / `verify_backup_batch_integrity` / `restore_backup_batch`（`pg_dump -Fc` + KB ZIP + 批次清单绑定版本/维度/签名/摘要，经 `pg_restore --single-transaction --exit-on-error --no-owner --no-privileges` 恢复至独立 `template0` 空库）；在 `tests/test_pg_b2_2_migration_restore.py` 验证 18 表规范化对账（区分 `NULL` 与 `b""`、UTC 微秒与 `float32` 打包摘要）、权限隔离与固定 3 问 RAG 一致性、截断归档回滚（`public_tables=0`）、图片/归属/正文/目录等数量单字节篡改定位及增量第二批恢复与脱敏输出；首个红灯 `1 failed in 9.53s`（退出码 `1`），定稿专项回归 `2 passed in 54.11s`（退出码 `0`，日志存 `.pytest-runs/pg04_b2_2_module.log`），全仓 Ruff `All checks passed!`，容器/卷/临时目录零残留，详见 [B1-PG04-B2.2 交付报告](docs/tier2_p0b_pg04_b2_2_report.md)。
+
+[PG04-B2.1 R2 独立验收通过](docs/tier2_p0b_pg04_b2_1_review_codex.md)。桌面 PostgreSQL 受管启动与初始化回滚在隔离环境通过。下方保留各轮历史结果。默认桌面仍用原库，当时的下一步为 B2.2 隔离迁移演练。
 
 ### 2026-12-17 · 第二梯队 B1-PG04-B2.1-R2（自定义 Docker 上下文空地址防护与初始化五阶段回滚）
 - **自定义 Docker 上下文空地址防护**：在 `src/support_agent/desktop_postgres.py` 将 `_is_local_docker_host` 拆分为默认严格模式（禁止空串/空白/`<no value>`）与仅限环境变量未设置场景的 `allow_empty=True`，新增 `_validate_context_endpoint` 并在 `_validate_local_docker_environment` 中统一覆盖显式 `DOCKER_CONTEXT` 与活动 `docker context show` 路径，由 `initialize_instance`、`ensure_ready` 与 `destroy_managed_instance` 共用，未确认本机端点归属前禁止发起资源变更或清理。
