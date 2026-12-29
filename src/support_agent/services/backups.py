@@ -34,6 +34,8 @@ def database_path(settings: Settings) -> Path:
 
 
 def backup_path(settings: Settings, name: str) -> Path:
+    if _is_postgresql(settings):
+        raise BackupError("PostgreSQL 模式下旧 SQLite ZIP 不作为有效备份下载")
     if not NAME_RE.fullmatch(name):
         raise BackupError("备份名称不合法")
     folder = Path(settings.backup_dir).resolve()
@@ -43,7 +45,19 @@ def backup_path(settings: Settings, name: str) -> Path:
     return path
 
 
+def _is_postgresql(settings: Settings) -> bool:
+    try:
+        return (make_url(settings.database_url).get_backend_name() or "").lower() == "postgresql"
+    except Exception:
+        return False
+
+
 def list_backups(settings: Settings) -> list[dict]:
+    if _is_postgresql(settings):
+        # PostgreSQL 路径严禁将历史 SQLite ZIP 误认为有效 PG 备份。
+        from .pg_continuous_backup import list_pg_backups
+
+        return list_pg_backups(Path(settings.backup_dir))
     folder = Path(settings.backup_dir).resolve()
     if not folder.exists():
         return []

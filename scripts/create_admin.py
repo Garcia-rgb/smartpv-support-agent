@@ -14,13 +14,19 @@ ROOT = Path(__file__).resolve().parents[1]
 os.chdir(Path(os.environ.get("SUPPORT_AGENT_DATA_DIR", ROOT)).resolve())
 sys.path.insert(0, str(ROOT / "src"))
 
-from support_agent.db import SessionFactory, create_schema  # noqa: E402
+from support_agent.config import get_settings  # noqa: E402
+from support_agent.db import (  # noqa: E402
+    SessionFactory,
+    create_schema,
+    verify_runtime_database_ready,
+)
 from support_agent.models import UserAccount  # noqa: E402
 from support_agent.services.auth import hash_password  # noqa: E402
 
 
 async def create_admin(password: str) -> bool:
-    await create_schema()
+    if await verify_runtime_database_ready(get_settings()):
+        await create_schema()
     async with SessionFactory() as db:
         existing = await db.scalar(select(UserAccount).where(UserAccount.username == "admin"))
         if existing:

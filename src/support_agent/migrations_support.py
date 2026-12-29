@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from collections import Counter, defaultdict
@@ -21,8 +22,30 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from .db import Base
 
 ROOT = Path(__file__).resolve().parents[2]
-ALEMBIC_INI_PATH = ROOT / "alembic.ini"
-MIGRATIONS_DIR = ROOT / "migrations"
+PACKAGE_DIR = Path(__file__).resolve().parent
+
+
+def locate_migration_assets() -> tuple[Path, Path]:
+    """Locate alembic.ini and migrations dir across env, repo, cwd, and wheel layouts."""
+    ini_candidates: list[Path] = []
+    dir_candidates: list[Path] = []
+    env_ini = os.environ.get("SMARTPV_ALEMBIC_INI")
+    env_dir = os.environ.get("SMARTPV_MIGRATIONS_DIR")
+    if env_ini:
+        ini_candidates.append(Path(env_ini))
+    if env_dir:
+        dir_candidates.append(Path(env_dir))
+
+    for base in (ROOT, Path.cwd(), PACKAGE_DIR / "migrations_bundle"):
+        ini_candidates.append(base / "alembic.ini")
+        dir_candidates.append(base / "migrations")
+
+    resolved_ini = next((p for p in ini_candidates if p.is_file()), ini_candidates[0])
+    resolved_dir = next((p for p in dir_candidates if p.is_dir()), dir_candidates[0])
+    return resolved_ini, resolved_dir
+
+
+ALEMBIC_INI_PATH, MIGRATIONS_DIR = locate_migration_assets()
 
 
 @dataclass
@@ -42,8 +65,9 @@ class SchemaCheckResult:
 
 
 def build_alembic_config(database_url: str | None = None) -> Config:
-    cfg = Config(str(ALEMBIC_INI_PATH))
-    cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
+    ini_path, migrations_dir = locate_migration_assets()
+    cfg = Config(str(ini_path))
+    cfg.set_main_option("script_location", str(migrations_dir))
     cfg.attributes["skip_logging_config"] = True
     if database_url:
         cfg.set_main_option("sqlalchemy.url", database_url)

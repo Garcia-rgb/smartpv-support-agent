@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -11,6 +14,19 @@ STRONG_HEADING_PATTERN = re.compile(r"^\*\*(.+?)\*\*(?:\s+★+)?\s*$")
 PAGE_RANGE_PATTERN = re.compile(r"p(\d+)[–-](\d+)")
 RESTRICTED_SECTION_TERMS = ("账号、密码与默认值", "密码重置")
 SMARTPV_CORPUS_ID = "smartpv_v2"
+
+
+@dataclass(frozen=True)
+class LoadedCorpusDocument:
+    """Single-read frozen snapshot of one corpus markdown file plus its parsed sections."""
+
+    document_id: str
+    title: str
+    source_path: Path
+    filename: str
+    raw_bytes: bytes
+    checksum: str
+    sections: tuple[KnowledgeChunk, ...]
 
 
 @dataclass(frozen=True)
@@ -111,32 +127,46 @@ def split_markdown_sections(text: str) -> list[tuple[str, str]]:
     return [(title, "\n".join(content).strip()) for title, content in sections]
 
 
-def _load_index(index_path: Path) -> dict[str, Any]:
+def _load_index(index_path: Path) -> tuple[bytes, dict[str, Any]]:
     try:
-        index = json.loads(index_path.read_text(encoding="utf-8"))
+        raw_index = index_path.read_bytes()
+        index = json.loads(raw_index.decode("utf-8"))
     except FileNotFoundError as exc:
         raise ValueError(f"知识库索引不存在：{index_path}") from exc
-    except json.JSONDecodeError as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"知识库索引不是有效 JSON：{index_path}") from exc
     if not isinstance(index.get("modules"), list) or not isinstance(index.get("appendices"), list):
         raise ValueError("知识库索引缺少 modules 或 appendices")
-    return index
+    return raw_index, index
 
 
-def load_smartpv_corpus(root: Path, *, include_restricted: bool = False) -> list[KnowledgeChunk]:
-    """读取本地 SmartPV 分卷；默认排除账号密码等受限章节。"""
-    index = _load_index(root / "HCSA-SmartPV-V2.0-index.json")
-    split_dir = root / "HCSA-SmartPV-V2.0-知识库分卷"
-    if not split_dir.is_dir():
-        raise ValueError(f"知识库分卷目录不存在：{split_dir}")
+def load_smartpv_corpus_documents(
+    root: Path,
+    *,
+    include_restricted: bool = False,
+) -> list[LoadedCorpusDocument]:
+    """Freeze index, volume listing & all volume bytes; verify whole batch after parsing."""
+    root_resolved = root.resolve()
+    index_path = root_resolved / "HCSA-SmartPV-V2.0-index.json"
+    if index_path.is_symlink():
+        raise ValueError("KB_SOURCE_UNSAFE: 知识库索引不得为符号链接。")
+    raw_index, index = _load_index(index_path)
+    split_dir_raw = root_resolved / "HCSA-SmartPV-V2.0-知识库分卷"
+    if split_dir_raw.is_symlink():
+        raise ValueError("KB_SOURCE_UNSAFE: 知识库分卷目录不得为符号链接。")
+    split_dir = split_dir_raw.resolve()
+    if not split_dir.is_dir() or not split_dir.is_relative_to(root_resolved):
+        raise ValueError(f"知识库分卷目录不存在或越界：{split_dir}")
 
+    # Snapshot ONLY the split directory entries (never scan unrelated directories).
+    initial_split_entries = sorted(p.name for p in split_dir.iterdir())
     entries = [*index["modules"], *index["appendices"]]
-    # 教材版本只在索引里（source / title），分卷标题和文件名都没有版本号，
-    # 所以在这里抽一次，传给它下面每个章节。
     corpus_version = extract_document_version(
         str(index.get("source", "")), str(index.get("title", ""))
     )
-    chunks: list[KnowledgeChunk] = []
+
+    # Phase 1: freeze every input volume's raw bytes once before any parsing.
+    frozen_volumes: list[tuple[dict[str, Any], str, str, Path, bytes, str]] = []
     for entry in entries:
         document_id = str(entry.get("id", "")).strip()
         title = str(entry.get("title", "")).strip()
@@ -148,15 +178,22 @@ def load_smartpv_corpus(root: Path, *, include_restricted: bool = False) -> list
         if len(matches) != 1:
             raise ValueError(f"{document_id} 应对应一份分卷，实际找到 {len(matches)} 份")
         source_path = matches[0]
-        page_start, page_end = _parse_page_range(entry.get("pages"))
+        if source_path.is_symlink() or not source_path.resolve().is_relative_to(split_dir):
+            raise ValueError(f"KB_SOURCE_UNSAFE: 分卷文件非法或越界：{source_path.name}")
+        raw_bytes = source_path.read_bytes()
+        doc_checksum = hashlib.sha256(raw_bytes).hexdigest()
+        frozen_volumes.append((entry, document_id, title, source_path, raw_bytes, doc_checksum))
 
-        for section_title, content in split_markdown_sections(
-            source_path.read_text(encoding="utf-8")
-        ):
+    # Phase 2: parse sections strictly from the frozen bytes (identical source as checksum).
+    documents: list[LoadedCorpusDocument] = []
+    for entry, document_id, title, source_path, raw_bytes, doc_checksum in frozen_volumes:
+        page_start, page_end = _parse_page_range(entry.get("pages"))
+        doc_sections: list[KnowledgeChunk] = []
+        for section_title, content in split_markdown_sections(raw_bytes.decode("utf-8")):
             restricted = any(term in section_title for term in RESTRICTED_SECTION_TERMS)
             if restricted and not include_restricted:
                 continue
-            chunks.append(
+            doc_sections.append(
                 KnowledgeChunk(
                     document_id=document_id,
                     document_title=title,
@@ -169,7 +206,45 @@ def load_smartpv_corpus(root: Path, *, include_restricted: bool = False) -> list
                     document_version=corpus_version,
                 )
             )
+        if doc_sections:
+            documents.append(
+                LoadedCorpusDocument(
+                    document_id=document_id,
+                    title=title,
+                    source_path=source_path,
+                    filename=source_path.name,
+                    raw_bytes=raw_bytes,
+                    checksum=doc_checksum,
+                    sections=tuple(doc_sections),
+                )
+            )
 
-    if not chunks:
+    # Phase 3: whole-batch final stability verification (index + directory listing + ALL volumes).
+    if index_path.is_symlink() or not index_path.is_file() or index_path.read_bytes() != raw_index:
+        raise ValueError("KB_SOURCE_UNSTABLE: 知识库索引在解析期间发生变化，已整批拒绝导入。")
+    if split_dir_raw.is_symlink() or not split_dir.is_dir():
+        raise ValueError("KB_SOURCE_UNSTABLE: 知识库分卷目录在解析期间发生变化，已整批拒绝导入。")
+    if sorted(p.name for p in split_dir.iterdir()) != initial_split_entries:
+        raise ValueError(
+            "KB_SOURCE_UNSTABLE: 分卷目录文件集合发生变化（新增、删除或重命名），已整批拒绝导入。"
+        )
+    for _entry, _doc_id, _title, source_path, raw_bytes, _checksum in frozen_volumes:
+        if (
+            source_path.is_symlink()
+            or not source_path.is_file()
+            or not source_path.resolve().is_relative_to(split_dir)
+            or source_path.read_bytes() != raw_bytes
+        ):
+            raise ValueError(
+                f"KB_SOURCE_UNSTABLE: 分卷在整批解析期间发生变化（{source_path.name}），已拒导入。"
+            )
+
+    if not any(doc.sections for doc in documents):
         raise ValueError("知识库中没有可读取的章节")
-    return chunks
+    return documents
+
+
+def load_smartpv_corpus(root: Path, *, include_restricted: bool = False) -> list[KnowledgeChunk]:
+    """读取本地 SmartPV 分卷；默认排除账号密码等受限章节。"""
+    docs = load_smartpv_corpus_documents(root, include_restricted=include_restricted)
+    return [section for doc in docs for section in doc.sections]

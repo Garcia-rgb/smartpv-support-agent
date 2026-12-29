@@ -698,6 +698,7 @@ class DesktopPostgresManager:
         embedding_dimension: int = 512,
         cancel_event: threading.Event | None = None,
         engine_timeout: float = 120.0,
+        origin: str = "b2_1_managed",
     ) -> DesktopPostgresEndpoint:
         """Explicitly create a dedicated persistent PG16+pgvector instance and run 0001."""
         if self.manifest_path.exists() or self.credentials_path.exists():
@@ -761,6 +762,7 @@ class DesktopPostgresManager:
             "image": self.image,
             "embedding_backend": embedding_backend,
             "embedding_dimension": embedding_dimension,
+            "origin": origin,
             "initialized": False,
         }
         stage = InitStage.NOT_STARTED

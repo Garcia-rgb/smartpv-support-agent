@@ -32,8 +32,14 @@ def run(port: int, token: str, parent_pid: int):
         from support_agent.config import Settings, get_settings
 
         if os.environ.get("SUPPORT_AGENT_DESKTOP_PG") == "1":
-            # 桌面 PG 模式必须严格使用由桌面启动器注入的受管连接与维度，忽略外部 .env。
-            Settings.model_config["env_file"] = None
+            # 桌面 PG 模式保留 DATA_ROOT/.env 中的模型、思考模式、远程 Agent Loop、
+            # 知识库路径与隐私限制，同时屏蔽旧库地址、维度与自动建表覆盖。
+            from support_agent.desktop_runtime import install_desktop_pg_env_isolation
+
+            raw_db_url = (os.environ.get("DATABASE_URL") or "").strip()
+            if not raw_db_url.startswith("postgresql+asyncpg://"):
+                raise RuntimeError("DESKTOP_PG_CONFIG_INVALID: 缺少受管 PostgreSQL 连接配置。")
+            install_desktop_pg_env_isolation(Settings, DATA_ROOT)
             get_settings.cache_clear()
         print("Desktop API stage: import application", flush=True)
         from support_agent.main import app

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import time
 import zipfile
 from pathlib import Path
@@ -14,15 +15,30 @@ logger = logging.getLogger(__name__)
 
 
 def backup_state(settings):
+    if str(getattr(settings, "database_url", "")).lower().startswith("postgresql"):
+        from .pg_continuous_backup import load_pg_backup_state
+
+        return load_pg_backup_state(Path(settings.backup_dir))
     try:
         return json.loads((Path(settings.backup_dir) / "automatic-state.json").read_text("utf-8"))
     except (OSError, ValueError):
         return {}
 
 
-def automatic_backup(settings, *, force=False):
+def automatic_backup(settings, *, force=False, clock=None):
     if not settings.automatic_backup_enabled:
         return {"status": "disabled"}
+    if str(getattr(settings, "database_url", "")).lower().startswith("postgresql"):
+        from .pg_continuous_backup import run_pg_automatic_backup
+
+        return run_pg_automatic_backup(
+            settings,
+            force=force,
+            clock=clock,
+            data_root=Path(os.environ["SUPPORT_AGENT_DATA_DIR"])
+            if os.environ.get("SUPPORT_AGENT_DATA_DIR")
+            else None,
+        )
     folder = Path(settings.backup_dir).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     try:
@@ -57,7 +73,7 @@ def automatic_backup(settings, *, force=False):
         return {"status": "busy"}
 
 
-async def backup_loop(settings):
+async def backup_loop(settings, *, poll_seconds: float = 300.0, clock=None):
     while True:
-        await asyncio.to_thread(automatic_backup, settings)
-        await asyncio.sleep(300)
+        await asyncio.to_thread(automatic_backup, settings, clock=clock)
+        await asyncio.sleep(poll_seconds)

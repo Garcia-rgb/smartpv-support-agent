@@ -274,6 +274,7 @@ async def test_failed_migration_auto_restores_sqlite_backup(tmp_path):
 
 async def test_production_startup_checks_compatibility_without_create_schema(tmp_path, monkeypatch):
     db_url = "sqlite+aiosqlite:///" + str(tmp_path / "prod_startup.db")
+    monkeypatch.setenv("SUPPORT_AGENT_ALLOW_LEGACY_SQLITE", "1")
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("AUTH_ENABLED", "true")
     monkeypatch.setenv("SMARTPV_CREDENTIAL_PROFILE", "production")

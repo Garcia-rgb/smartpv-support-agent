@@ -22,14 +22,16 @@ async def probe(expected_version=None):
         importlib.import_module(name)
 
     from support_agent import __version__
-    from support_agent.db import create_schema, engine
+    from support_agent.config import get_settings
+    from support_agent.db import create_schema, engine, verify_runtime_database_ready
     print("Checking application", flush=True)
     from support_agent.main import STATIC_DIR
     if expected_version and __version__ != expected_version:
         raise RuntimeError("程序版本与安装包记录不一致")
     if STATIC_DIR is None:
         raise RuntimeError("客户端页面缺失")
-    await create_schema()
+    if await verify_runtime_database_ready(get_settings()):
+        await create_schema()
     await engine.dispose()
     print("release probe passed:", __version__)
 

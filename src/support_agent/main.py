@@ -39,8 +39,7 @@ from . import __version__
 from .admin_routes import router as admin_router
 from .config import Settings, get_settings, validate_runtime_settings
 from .data_routes import router as data_router
-from .db import create_schema, get_db
-from .migrations_support import verify_database_compatibility
+from .db import create_schema, get_db, verify_runtime_database_ready
 from .models import (
     AuditLog,
     Conversation,
@@ -160,20 +159,38 @@ STATIC_DIR = locate_static_dir()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """开发模式可自动建表，生产/试点启动只校验迁移版本与结构一致性。"""
+    """统一 PostgreSQL 运行入口：只验版本、结构与向量维度，严禁隐式建表。"""
     settings = get_settings()
     validate_runtime_settings(settings)
     configure_file_logging(settings.log_dir)
-    if settings.app_env in {"production", "pilot"} or settings.auto_create_schema is False:
-        await verify_database_compatibility(settings.database_url)
-    else:
+    allow_legacy_create = await verify_runtime_database_ready(settings)
+    if allow_legacy_create:
         await create_schema()
     tracer_provider = configure_tracing(
         settings.otel_exporter_otlp_endpoint, settings.otel_service_name,
     )
-    backup_task = asyncio.create_task(backup_loop(settings)) if (
-        settings.automatic_backup_enabled and settings.database_url.startswith("sqlite")
-    ) else None
+    if settings.database_url.lower().startswith("postgresql"):
+        from pathlib import Path as _Path
+
+        from .services.pg_continuous_backup import PG_BACKUP_REGISTRY, spot_check_pg_registry
+
+        bdir = _Path(settings.backup_dir)
+        if (bdir / PG_BACKUP_REGISTRY).is_file():
+            await asyncio.to_thread(
+                spot_check_pg_registry,
+                bdir,
+                database_url=settings.database_url,
+                data_root=(
+                    _Path(os.environ["SUPPORT_AGENT_DATA_DIR"])
+                    if os.environ.get("SUPPORT_AGENT_DATA_DIR")
+                    else None
+                ),
+            )
+    backup_task = (
+        asyncio.create_task(backup_loop(settings))
+        if settings.automatic_backup_enabled
+        else None
+    )
     try:
         yield
     finally:
@@ -1624,7 +1641,9 @@ async def get_session(
     await require_readable_history(db, settings.knowledge_access_enabled, user, session_id)
     messages = (
         await db.scalars(
-            select(Message).where(Message.session_id == session_id).order_by(Message.created_at)
+            select(Message)
+            .where(Message.session_id == session_id)
+            .order_by(Message.created_at, Message.id)
         )
     ).all()
     images: dict[str, list[MessageImageView]] = {}

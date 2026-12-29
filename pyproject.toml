@@ -94,6 +94,8 @@ packages = ["src/support_agent"]
 # 这样 pip 安装到任何环境、从任何工作目录启动都能命中 GET /（见 main.locate_static_dir）。
 "static" = "support_agent/static"
 "config/agent.toml" = "support_agent/defaults/agent.toml"
+"alembic.ini" = "support_agent/migrations_bundle/alembic.ini"
+"migrations" = "support_agent/migrations_bundle/migrations"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

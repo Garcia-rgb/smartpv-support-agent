@@ -331,6 +331,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
+    from .config import get_settings
+    from .db import DatabaseStartupError, validate_runtime_database_url
+
+    try:
+        validate_runtime_database_url(get_settings())
+    except DatabaseStartupError as exc:
+        print(f"error: {exc.code} | {exc.user_message}")
+        return EXIT_ISSUES
+
     uvicorn.run(
         "support_agent.main:app",
         host=args.host,

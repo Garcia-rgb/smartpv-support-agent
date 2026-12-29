@@ -93,10 +93,36 @@ def main(pg_manager=None) -> int:
     url = None
     port = None
     pg_endpoint = None
+    runtime_pointer = None
+    managed_kb_dir: Path | None = None
+    startup_mode = "never_switched"
+    pointer_error = None
     launch_token = secrets.token_hex(16)
-    use_managed_pg = (pg_manager is not None) or (
+    env_requests_pg = (pg_manager is not None) or (
         os.environ.get("SUPPORT_AGENT_DESKTOP_PG") == "1"
     )
+    try:
+        from support_agent.desktop_switch import evaluate_desktop_startup_state
+
+        startup_mode, runtime_pointer = evaluate_desktop_startup_state(
+            DATA_ROOT,
+            env_requests_pg=env_requests_pg,
+        )
+        if runtime_pointer is not None:
+            from support_agent.desktop_switch import resolve_managed_kb_dir
+
+            managed_kb_dir = resolve_managed_kb_dir(DATA_ROOT, runtime_pointer)
+    except Exception as exc:
+        from support_agent.desktop_postgres import DesktopPostgresError
+
+        if isinstance(exc, DesktopPostgresError):
+            pointer_error = exc
+        else:
+            pointer_error = DesktopPostgresError(
+                "DESKTOP_POINTER_CORRUPTED",
+                "桌面运行指针检查失败，已拒绝启动且不会回落到旧 SQLite。",
+            )
+    use_managed_pg = (startup_mode == "postgres") or env_requests_pg
     (DATA_ROOT / ".logs").mkdir(parents=True, exist_ok=True)
     service_log = (DATA_ROOT / ".logs/desktop-service.log").open("a", encoding="utf-8")
 
@@ -135,11 +161,21 @@ def main(pg_manager=None) -> int:
         env["PYTHONNOUSERSITE"] = "1"
         env.pop("PYTHONHOME", None)
         if endpoint is not None:
+            env.pop("SUPPORT_AGENT_ALLOW_LEGACY_SQLITE", None)
             env["SUPPORT_AGENT_DESKTOP_PG"] = "1"
             env["DATABASE_URL"] = endpoint.render_url()
             env["AUTO_CREATE_SCHEMA"] = "false"
             env["EMBEDDING_BACKEND"] = endpoint.embedding_backend
             env["EMBEDDING_DIMENSION"] = str(endpoint.embedding_dimension)
+            if managed_kb_dir is not None:
+                env["KNOWLEDGE_BASE_DIR"] = str(managed_kb_dir)
+                env["SUPPORT_AGENT_MANAGED_KB_DIR"] = str(managed_kb_dir)
+        else:
+            if startup_mode != "never_switched" or pointer_error is not None:
+                raise RuntimeError(
+                    "DESKTOP_LEGACY_FALLBACK_BLOCKED: 非未切换状态严禁启用旧 SQLite 兼容回落。"
+                )
+            env["SUPPORT_AGENT_ALLOW_LEGACY_SQLITE"] = "1"
         return subprocess.Popen([
             str(interpreter), "-u", str(ROOT / "scripts/desktop_server.py"),
             "--port", str(port), "--token", launch_token, "--parent", str(os.getpid()),
@@ -178,11 +214,24 @@ def main(pg_manager=None) -> int:
         mgr = _active_pg_manager()
         raw_dim = os.environ.get("EMBEDDING_DIMENSION")
         dim = int(raw_dim) if (raw_dim and raw_dim.isdigit()) else None
-        return mgr.ensure_ready(
-            embedding_backend=os.environ.get("EMBEDDING_BACKEND"),
+        backend_req = os.environ.get("EMBEDDING_BACKEND")
+        if runtime_pointer is not None:
+            target = runtime_pointer["target_identity"]
+            backend_req = str(target["embedding_backend"])
+            dim = int(target["embedding_dimension"])
+        endpoint = mgr.ensure_ready(
+            embedding_backend=backend_req,
             embedding_dimension=dim,
             cancel_event=stopping,
         )
+        from support_agent.desktop_switch import evaluate_desktop_startup_state
+
+        evaluate_desktop_startup_state(
+            DATA_ROOT,
+            resolved_endpoint=endpoint,
+            env_requests_pg=True,
+        )
+        return endpoint
 
     def initialize():
         nonlocal server, url, port, pg_endpoint
@@ -192,6 +241,8 @@ def main(pg_manager=None) -> int:
             stage("loading_service")
             from start_client import HOST, pick_port, reachable
 
+            if pointer_error is not None:
+                raise pointer_error
             if stopping.is_set():
                 return
             if use_managed_pg:
@@ -203,6 +254,8 @@ def main(pg_manager=None) -> int:
             if reachable(HOST, port):
                 raise RuntimeError("本机服务端口均被占用，请关闭旧启动窗口后重试。")
             target = f"http://{HOST}:{port}"
+            if pointer_error is not None:
+                raise pointer_error
             if stopping.is_set():
                 return
             current_server = launch_service_if_running(pg_endpoint)
@@ -244,7 +297,9 @@ def main(pg_manager=None) -> int:
                 return
 
             if not service_log.closed:
-                print(traceback.format_exc(), flush=True)
+                from support_agent.desktop_runtime import redact_desktop_text
+
+                print(redact_desktop_text(traceback.format_exc()), flush=True)
             stage("failed")
             with server_lock:
                 has_server = server is not None

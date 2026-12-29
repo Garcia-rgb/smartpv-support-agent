@@ -37,7 +37,11 @@ from xml.etree import ElementTree as ET
 from sqlalchemy import select
 
 from support_agent.config import get_settings
-from support_agent.db import SessionFactory, create_schema
+from support_agent.db import (
+    SessionFactory,
+    create_schema,
+    verify_runtime_database_ready,
+)
 from support_agent.models import DocumentChunk, SourceDocument
 from support_agent.services.cache import get_retrieval_cache
 from support_agent.services.documents import PageText, checksum, chunk_pages
@@ -208,7 +212,8 @@ async def main() -> int:
     digest = checksum(markdown.encode("utf-8"))
     document_id = args.document_id or source.stem
 
-    await create_schema()
+    if await verify_runtime_database_ready(settings):
+        await create_schema()
     async with SessionFactory() as db:
         existing = await db.scalar(select(SourceDocument).where(SourceDocument.checksum == digest))
         if existing:

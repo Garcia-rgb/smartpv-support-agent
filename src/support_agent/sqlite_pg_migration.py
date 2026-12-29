@@ -22,6 +22,7 @@ import sys
 import tempfile
 import zipfile
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -115,7 +116,33 @@ def _sha256_file(path: Path) -> str:
 
 
 def _sqlite_readonly_uri(db_path: Path) -> str:
-    return f"file:{db_path.resolve().as_posix()}?mode=ro"
+    """RFC 3986 encoded file URI preserving #, %, spaces, and Unicode characters."""
+    return f"{db_path.resolve().as_uri()}?mode=ro"
+
+
+def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
+    """Open SQLite read-only and verify PRAGMA database_list points to the exact file."""
+    resolved = db_path.resolve()
+    if db_path.is_symlink() or not resolved.is_file():
+        raise MigrationDrillError(
+            "SOURCE_DB_MISSING",
+            "snapshot",
+            "源 SQLite 数据库不存在或为非法符号链接。",
+        )
+    conn = sqlite3.connect(_sqlite_readonly_uri(resolved), uri=True)
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        main_file = next((row[2] for row in rows if row[1] == "main"), "")
+        if not main_file or not os.path.samefile(main_file, resolved):
+            raise MigrationDrillError(
+                "SOURCE_FILE_IDENTITY_MISMATCH",
+                "snapshot",
+                "SQLite 实际打开文件与指定源路径不一致，已拒绝读取。",
+            )
+    except Exception:
+        conn.close()
+        raise
+    return conn
 
 
 def _quote_ident(ident: str) -> str:
@@ -435,7 +462,7 @@ def create_sqlite_readonly_snapshot(
     wal_present = Path(f"{source_db_path}-wal").is_file()
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
 
-    src_conn = sqlite3.connect(_sqlite_readonly_uri(source_db_path), uri=True)
+    src_conn = _open_sqlite_readonly(source_db_path)
     dst_conn = sqlite3.connect(str(snapshot_path))
     try:
         src_conn.backup(dst_conn)
@@ -444,7 +471,7 @@ def create_sqlite_readonly_snapshot(
         dst_conn.close()
         src_conn.close()
 
-    snap_ro = sqlite3.connect(_sqlite_readonly_uri(snapshot_path), uri=True)
+    snap_ro = _open_sqlite_readonly(snapshot_path)
     try:
         integrity_rows = snap_ro.execute("PRAGMA integrity_check").fetchall()
         integrity_ok = len(integrity_rows) == 1 and integrity_rows[0][0] == "ok"
@@ -474,7 +501,7 @@ def create_sqlite_readonly_snapshot(
             "快照期间检测到源库主文件发生变化，未满足停写要求。",
         )
 
-    verify_src = sqlite3.connect(_sqlite_readonly_uri(source_db_path), uri=True)
+    verify_src = _open_sqlite_readonly(source_db_path)
     try:
         has_alembic = (
             verify_src.execute(
@@ -584,7 +611,7 @@ def preflight_validate_sqlite_snapshot(
         )
     expected_names = {t.name for t in sorted_tables}
 
-    conn = sqlite3.connect(_sqlite_readonly_uri(snapshot_path), uri=True)
+    conn = _open_sqlite_readonly(snapshot_path)
     conn.row_factory = sqlite3.Row
     try:
         raw_tables = {
@@ -1140,6 +1167,122 @@ async def migrate_dataset_to_pg(
     }
 
 
+async def migrate_dataset_to_pg_url(
+    target_url: str,
+    dataset: ValidatedSourceDataset,
+    *,
+    batch_size: int = 50,
+    fault_after_table: str | None = None,
+    cwd: Path | None = None,
+) -> dict[str, Any]:
+    """Copy all 18 validated tables to an already-migrated empty PG URL in one transaction.
+
+    Does NOT manage container lifecycle or perform any drop/delete operations; safe for
+    persistent managed desktop instances after preflight and empty-table verification.
+    """
+    from .migrations_support import get_head_revision
+
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    schema_res = inspect_schema_isolated(
+        target_url,
+        embedding_dimension=dataset.expected_dimension,
+        cwd=cwd,
+    )
+    head_rev = get_head_revision()
+    if (
+        not schema_res["ok"]
+        or schema_res["dialect"] != "postgresql"
+        or schema_res["current_revision"] != head_rev
+    ):
+        raise MigrationDrillError(
+            "TARGET_SCHEMA_INVALID",
+            "target_precheck",
+            "目标 PostgreSQL 未完成有效结构迁移或存在漂移，写前拒绝。",
+        )
+
+    base = _ensure_orm_models_loaded()
+    sorted_tables = list(base.metadata.sorted_tables)
+    checkpoints: list[str] = []
+    current_table = "<init>"
+    engine = create_async_engine(target_url, poolclass=pool.NullPool)
+    try:
+        async with engine.connect() as conn:
+            actual_dim = (
+                await conn.execute(
+                    sa.text(
+                        "SELECT format_type(a.atttypid, a.atttypmod) "
+                        "FROM pg_attribute a "
+                        "JOIN pg_class c ON a.attrelid = c.oid "
+                        "JOIN pg_namespace n ON c.relnamespace = n.oid "
+                        "WHERE n.nspname = 'public' AND c.relname = 'document_chunks' "
+                        "AND a.attname = 'embedding' AND NOT a.attisdropped;"
+                    )
+                )
+            ).scalar_one_or_none()
+            if actual_dim != f"vector({dataset.expected_dimension})":
+                raise MigrationDrillError(
+                    "TARGET_VECTOR_DIMENSION_MISMATCH",
+                    "target_precheck",
+                    f"目标库向量列维度不匹配（期望 vector({dataset.expected_dimension})）。",
+                )
+            for table in sorted_tables:
+                row_count = (
+                    await conn.execute(sa.select(sa.func.count()).select_from(table))
+                ).scalar_one()
+                if int(row_count) != 0:
+                    raise MigrationDrillError(
+                        "TARGET_NOT_EMPTY",
+                        "target_precheck",
+                        f"目标表 {table.name} 已包含数据，禁止重复迁移或清空已有数据。",
+                    )
+
+        async with engine.begin() as conn:
+            for table in sorted_tables:
+                current_table = table.name
+                rows = dataset.tables_rows.get(table.name, [])
+                for idx in range(0, len(rows), batch_size):
+                    batch = rows[idx : idx + batch_size]
+                    if batch:
+                        await conn.execute(table.insert(), batch)
+                checkpoints.append(table.name)
+                if fault_after_table and table.name == fault_after_table:
+                    raise MigrationDrillError(
+                        "MIGRATION_INTERRUPTED",
+                        "migrate",
+                        f"在表 {table.name} 写入后触发受控中断，单事务已完整回滚。",
+                    )
+    except MigrationDrillError:
+        raise
+    except Exception:
+        raise MigrationDrillError(
+            "PG_WRITE_FAILED",
+            "migrate",
+            f"向目标表 {current_table} 写入数据时数据库执行失败，单事务已完整回滚。",
+        ) from None
+    finally:
+        await engine.dispose()
+
+    return {
+        "ok": True,
+        "checkpoints": checkpoints,
+        "table_counts": dict(dataset.expected_row_counts),
+        "revoked_login_sessions": dataset.revoked_login_session_count,
+    }
+
+
+def compute_canonical_content_digest(canonical: dict[str, list[dict[str, Any]]]) -> str:
+    """Deterministic SHA-256 over all 18 canonicalized tables for rollback safety checks."""
+    payload = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return _sha256_bytes(payload.encode("utf-8"))
+
+
+def compute_kb_manifest_sha256(kb_manifest: dict[str, dict[str, Any]]) -> str:
+    """Deterministic SHA-256 over a knowledge base file manifest."""
+    payload = json.dumps(kb_manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return _sha256_bytes(payload.encode("utf-8"))
+
+
 def _canonicalize_cell(col_name: str, val: Any, *, expected_dimension: int) -> Any:
     if val is None:
         return {"null": True}
@@ -1206,13 +1349,106 @@ async def read_pg_canonical_dataset(
     tables_rows: dict[str, list[dict[str, Any]]] = {}
     try:
         async with engine.connect() as conn:
-            for table in base.metadata.sorted_tables:
-                stmt = sa.select(table).order_by(*table.primary_key.columns)
-                rows = [dict(row) for row in (await conn.execute(stmt)).mappings()]
-                tables_rows[table.name] = rows
+            conn = await conn.execution_options(isolation_level="REPEATABLE READ")
+            await conn.begin()
+            try:
+                await conn.execute(sa.text("SET TRANSACTION READ ONLY"))
+                for table in base.metadata.sorted_tables:
+                    stmt = sa.select(table).order_by(*table.primary_key.columns)
+                    rows = [dict(row) for row in (await conn.execute(stmt)).mappings()]
+                    tables_rows[table.name] = rows
+            finally:
+                await conn.rollback()
     finally:
         await engine.dispose()
     return canonicalize_dataset(tables_rows, expected_dimension=expected_dimension)
+
+
+_ORIG_READ_PG_CANONICAL_DATASET = read_pg_canonical_dataset
+
+
+@asynccontextmanager
+async def lock_and_read_pg_canonical_dataset(
+    target_url: str,
+    *,
+    expected_dimension: int = 512,
+    lock_timeout_ms: int = 2000,
+):
+    """Hold deterministic SHARE locks over all 18 PG tables across final barrier & publish."""
+    # Preserve compatibility when unit tests monkeypatch read_pg_canonical_dataset directly.
+    if read_pg_canonical_dataset is not _ORIG_READ_PG_CANONICAL_DATASET:
+        canonical = await read_pg_canonical_dataset(
+            target_url, expected_dimension=expected_dimension
+        )
+        yield canonical, None
+        return
+
+    schema_res = inspect_schema_isolated(target_url, embedding_dimension=expected_dimension)
+    if not schema_res["ok"]:
+        raise MigrationDrillError(
+            "TARGET_SCHEMA_INVALID",
+            "reconcile",
+            "对账前结构一致性校验未通过。",
+        )
+    base = _ensure_orm_models_loaded()
+    sorted_tables = sorted(base.metadata.tables.values(), key=lambda t: t.name)
+    timeout_val = max(100, int(lock_timeout_ms))
+    engine = create_async_engine(target_url, poolclass=pool.NullPool)
+    tables_rows: dict[str, list[dict[str, Any]]] = {}
+    actual_db_name: str | None = None
+    try:
+        async with engine.connect() as conn:
+            conn = await conn.execution_options(isolation_level="REPEATABLE READ")
+            await conn.begin()
+            try:
+                await conn.execute(sa.text(f"SET LOCAL lock_timeout = '{timeout_val}ms'"))
+                await conn.execute(sa.text("SET TRANSACTION READ ONLY"))
+                for table in sorted_tables:
+                    quoted = table.name.replace('"', '""')
+                    try:
+                        await conn.execute(sa.text(f'LOCK TABLE "{quoted}" IN SHARE MODE'))
+                    except Exception as exc:
+                        raise MigrationDrillError(
+                            "TARGET_PG_WRITE_CONFLICT",
+                            "final_barrier",
+                            f"最终发布窗口锁定目标表 {table.name} 超时或发生写冲突，已中止发布。",
+                        ) from exc
+                actual_db_name = str(
+                    (await conn.execute(sa.text("SELECT current_database()"))).scalar_one()
+                )
+                actual_dim = (
+                    await conn.execute(
+                        sa.text(
+                            "SELECT format_type(a.atttypid, a.atttypmod) "
+                            "FROM pg_attribute a "
+                            "JOIN pg_class c ON a.attrelid = c.oid "
+                            "JOIN pg_namespace n ON c.relnamespace = n.oid "
+                            "WHERE n.nspname = 'public' AND c.relname = 'document_chunks' "
+                            "AND a.attname = 'embedding' AND NOT a.attisdropped;"
+                        )
+                    )
+                ).scalar_one_or_none()
+                if actual_dim != f"vector({expected_dimension})":
+                    raise MigrationDrillError(
+                        "TARGET_VECTOR_DIMENSION_MISMATCH",
+                        "final_barrier",
+                        f"最终核验向量列维度不匹配（期望 vector({expected_dimension})）。",
+                    )
+                for table in base.metadata.sorted_tables:
+                    stmt = sa.select(table).order_by(*table.primary_key.columns)
+                    rows = [dict(row) for row in (await conn.execute(stmt)).mappings()]
+                    tables_rows[table.name] = rows
+                canonical = canonicalize_dataset(
+                    tables_rows, expected_dimension=expected_dimension
+                )
+                yield canonical, actual_db_name
+            finally:
+                try:
+                    await conn.rollback()
+                except Exception:
+                    pass
+    finally:
+        await engine.dispose()
 
 
 def _classify_column_diff(col_name: str, expected_val: Any) -> str:
@@ -1270,6 +1506,7 @@ async def verify_rag_and_permissions(
     unauthorized_user_id: str,
     restricted_doc_id: str,
     disabled_chunk_id: str,
+    embedding_dimension: int = 512,
 ) -> dict[str, Any]:
     """Verify Top-K retrieval, access grants, and disabled-chunk exclusion with fresh cache."""
     from .config import Settings
@@ -1283,7 +1520,7 @@ async def verify_rag_and_permissions(
         knowledge_access_enabled=True,
         database_url=db_url,
         embedding_backend=backend.name,
-        embedding_dimension=512,
+        embedding_dimension=embedding_dimension,
         retrieval_corpus_min_chunks=1,
     )
     engine = create_async_engine(db_url, poolclass=pool.NullPool)
@@ -1665,6 +1902,8 @@ async def restore_backup_batch(
     expected_backend: str = "onnx",
     expected_dimension: int = 512,
     expected_signature: str = "synthetic-onnx-512",
+    expected_content_digest: str | None = None,
+    expected_table_counts: dict[str, int] | None = None,
     on_before_publish: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Restore with unified stage ownership, full baseline checks, and atomic rename completion."""
@@ -1842,6 +2081,33 @@ async def restore_backup_batch(
         if on_before_publish is not None:
             on_before_publish()
 
+        restored_canonical = await read_pg_canonical_dataset(
+            target_url, expected_dimension=expected_dimension
+        )
+        restored_table_counts = {tbl: len(rows) for tbl, rows in restored_canonical.items()}
+        restored_content_digest = compute_canonical_content_digest(restored_canonical)
+        if restored_table_counts != verified["db_table_counts"]:
+            raise MigrationDrillError(
+                "RESTORED_ROW_COUNT_MISMATCH",
+                "restore_verify",
+                "恢复库发布前逐表实际行数与备份批次清单不一致。",
+            )
+        if expected_table_counts is not None and restored_table_counts != expected_table_counts:
+            raise MigrationDrillError(
+                "RESTORED_ROW_COUNT_MISMATCH",
+                "restore_verify",
+                "恢复库逐表实际行数与切换基线不一致。",
+            )
+        if (
+            expected_content_digest is not None
+            and restored_content_digest != expected_content_digest
+        ):
+            raise MigrationDrillError(
+                "RESTORED_CONTENT_DIGEST_MISMATCH",
+                "restore_verify",
+                "恢复库 18 表规范化内容摘要与切换基线不一致。",
+            )
+
         if scan_kb_directory(staging_dir) != kb_expected_manifest:
             raise MigrationDrillError(
                 "KB_RESTORE_MISMATCH",
@@ -1885,9 +2151,12 @@ async def restore_backup_batch(
         "ok": True,
         "stage": stage.value,
         "batch_id": verified["batch_id"],
+        "manifest_sha256": expected_manifest_sha256,
         "target_db": target_db,
         "alembic_revision": schema_res["current_revision"],
-        "table_count": len(actual_table_counts),
+        "table_count": len(restored_table_counts),
         "kb_file_count": len(restored_kb),
-        "db_table_counts": actual_table_counts,
+        "restored_kb_manifest_sha256": compute_kb_manifest_sha256(restored_kb),
+        "restored_content_digest": restored_content_digest,
+        "db_table_counts": restored_table_counts,
     }

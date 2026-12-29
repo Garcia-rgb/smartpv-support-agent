@@ -1,19 +1,34 @@
 services:
+  migrate:
+    build: .
+    restart: "no"
+    command: ["python", "scripts/migrate.py"]
+    environment:
+      APP_ENV: ${DEPLOY_ENV:-docker}
+      DATABASE_URL: postgresql+asyncpg://agent:${POSTGRES_PASSWORD:-agent}@postgres:5432/agent
+      EMBEDDING_BACKEND: ${EMBEDDING_BACKEND:-hash}
+      EMBEDDING_DIMENSION: "${EMBEDDING_DIMENSION:-384}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   api:
     build: .
     # 崩溃或宿主机重启后自动拉起。用 unless-stopped 而非 always：
     # 手动 down 掉的服务不该在下次开机时自己回来。
     restart: unless-stopped
     ports:
-      - "${API_BIND_HOST:-127.0.0.1}:8000:8000"
+      - "${API_BIND_HOST:-127.0.0.1}:${API_BIND_PORT:-8000}:8000"
     environment:
       APP_ENV: ${DEPLOY_ENV:-docker}
+      AUTO_CREATE_SCHEMA: "false"
       AUTH_ENABLED: "true"
       KNOWLEDGE_ACCESS_ENABLED: "${KNOWLEDGE_ACCESS_ENABLED:-true}"
       REGISTRATION_INVITE_CODE: "${REGISTRATION_INVITE_CODE:-}"
       BACKUP_DIR: /app/operations/backups
       LOG_DIR: /app/operations/logs
-      DATABASE_URL: postgresql+asyncpg://agent:${POSTGRES_PASSWORD:-agent}@postgres:5432/agent
+      # 运行角色仅具备 DML 权限，无 DDL/建表权限，确保绕过 Alembic 不可能建表。
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_RUNTIME_USER:-agent_runtime}:${POSTGRES_RUNTIME_PASSWORD:-agent_runtime_local}@postgres:5432/agent
       REDIS_URL: redis://redis:6379/0
       CONFIRMATION_SECRET: ${CONFIRMATION_SECRET:-local-compose-secret}
       LLM_BASE_URL: ${LLM_BASE_URL:-}
@@ -25,29 +40,20 @@ services:
       PRIVACY_ROUTING_ENABLED: "true"
       APPROVED_REMOTE_PAYLOADS: "${APPROVED_REMOTE_PAYLOADS:-[]}"
       RETRIEVAL_CORPUS_ID: smartpv_v2
-      # 向量后端。默认沿用哈希向量，容器开箱可用。
-      # 要跑本地语义模型，把下面两行改成 onnx / 512，并取消本服务 volumes 里
-      # /models 那行的注释（模型目录约 90MB，不进镜像也不进仓库）。
-      EMBEDDING_BACKEND: hash
-      EMBEDDING_DIMENSION: "384"
-      # 保持 0.0：拒答由语料范围判据承担（见 services/rag.py 的 out_of_corpus），
-      # 不是分数阈值。实测库内问题的 top1 最低只有 0.324（「AFCI 保护动作了怎么办」），
-      # 而库外问题在语义向量下最高能到 0.486（「怎么考驾照」撞上「危险品运输管理」一节），
-      # 两者重叠，设任何阈值都会误伤。
+      # 向量后端与 migrate 保持一致。Compose 默认 hash/384，桌面受管实例为 onnx/512。
+      EMBEDDING_BACKEND: ${EMBEDDING_BACKEND:-hash}
+      EMBEDDING_DIMENSION: "${EMBEDDING_DIMENSION:-384}"
+      # 保持 0.0：拒答由语料范围判据承担（见 services/rag.py 的 out_of_corpus）。
       RETRIEVAL_MIN_SCORE: "0.0"
-      # 检索缓存与限流共用上面那个 REDIS_URL。Redis 挂掉时服务会降级到进程内实现
-      # （/health 的 cache.degraded 会翻真），接口本身不受影响——只是命中率下降、
-      # 限流额度按进程数放大。
       CACHE_TTL_SECONDS: "300"
-      # 单用户每窗口的 /chat 次数，0 表示不限流。
       RATE_LIMIT_REQUESTS: "30"
       RATE_LIMIT_WINDOW_SECONDS: "60"
     volumes:
       - operations_data:/app/operations
       - knowledge_base_data:/app/knowledge_base
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     healthcheck:
@@ -56,7 +62,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)",
         ]
       interval: 10s
       timeout: 3s
@@ -70,14 +76,17 @@ services:
     image: pgvector/pgvector:pg16
     restart: unless-stopped
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${POSTGRES_BIND_PORT:-5433}:5432"
     environment:
       POSTGRES_DB: agent
       POSTGRES_USER: agent
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent}
+      POSTGRES_RUNTIME_USER: ${POSTGRES_RUNTIME_USER:-agent_runtime}
+      POSTGRES_RUNTIME_PASSWORD: ${POSTGRES_RUNTIME_PASSWORD:-agent_runtime_local}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./scripts/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./scripts/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./scripts/init_runtime_role.sh:/docker-entrypoint-initdb.d/02_init_runtime_role.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U agent -d agent"]
       interval: 5s
