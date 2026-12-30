@@ -1591,7 +1591,7 @@ def _configure_south(
     table_numbers: dict[str, int],
     base_devices: list[ET.Element],
     same_table_ids: set[int],
-) -> tuple[ET.Element, dict[int, ET.Element], dict[int, SouthModel]]:
+) -> tuple[ET.Element, dict[int, ET.Element]]:
     """Build updated south_device.xml with non-overlapping StartAddress & AlarmAddress."""
     old_by_name = {(d.findtext("BusiName") or "").strip(): d for d in base_devices}
     old_by_id = {int(d.attrib["id"]): d for d in base_devices if d.attrib.get("id", "").isdigit()}
@@ -1686,7 +1686,6 @@ def _configure_south(
 
     root = ET.Element("Device")
     by_order: dict[int, ET.Element] = {}
-    models_by_order: dict[int, SouthModel] = {}
     cursor = 1
     for dev, tag, model, start, alarm in planned_nodes:
         if start is None:
@@ -1712,10 +1711,9 @@ def _configure_south(
                 el = ET.SubElement(tag, key)
             el.text = str(val)
         by_order[dev.order] = tag
-        models_by_order[dev.order] = model
         root.append(tag)
     validate_south_intervals(root)
-    return root, by_order, models_by_order
+    return root, by_order
 
 
 def validate_south_intervals(south_root: ET.Element) -> None:
@@ -2739,6 +2737,22 @@ def _collect_north_rows(
     return all_north_rows
 
 
+def _south_point_files(
+    device_models: dict[int, SouthModel],
+    table_numbers: dict[str, int],
+    *,
+    prefix: str,
+    use_hash_source: bool = False,
+) -> dict[str, bytes]:
+    by_tid = {table_numbers[m.sha256]: m for m in device_models.values()}
+    files: dict[str, bytes] = {}
+    for tid, model in sorted(by_tid.items()):
+        files[f"{prefix}/point/{tid}.xml"] = model.xml_bytes
+        src_name = f"{tid}#.xlsx" if use_hash_source else f"{tid}.xlsx"
+        files[f"{prefix}/point_source/{src_name}"] = model.xlsx_bytes
+    return files
+
+
 def _build_north_outputs(
     *,
     north_files: list[tuple[str, bytes]],
@@ -2747,7 +2761,6 @@ def _build_north_outputs(
     models_by_order: dict[int, SouthModel],
     synthetic: SyntheticStore,
     read_fn: Any,
-    tar_idx: dict[str, tarfile.TarInfo],
     base_devices: list[ET.Element],
     backup_models: dict[int, SouthModel],
     logger_esn: str,
@@ -2814,18 +2827,20 @@ def _build_north_outputs(
                 channel_targets[ch].setdefault(dev_id, []).append(tag)
 
         for ch, fname in NORTH_CHANNELS.items():
+            targets_for_ch = channel_targets[ch]
+            if not targets_for_ch:
+                continue
             orig_yaml = read_fn(fname)
-            if orig_yaml and channel_targets[ch]:
+            if orig_yaml:
                 header, _ = _parse_sgcc_yaml(orig_yaml)
-                north_changes[f"backup/{fname}"] = _render_sgcc_yaml(
-                    header, channel_targets[ch], logger_esn, south_by_order
-                )
-                north_counts[ch] = sum(len(v) for v in channel_targets[ch].values())
-            elif default_station_header and ch == "sub" and channel_targets[ch]:
-                north_changes[f"backup/{fname}"] = _render_sgcc_yaml(
-                    default_station_header, channel_targets[ch], logger_esn, south_by_order
-                )
-                north_counts[ch] = sum(len(v) for v in channel_targets[ch].values())
+            elif default_station_header and ch == "sub":
+                header = default_station_header
+            else:
+                continue
+            north_changes[f"backup/{fname}"] = _render_sgcc_yaml(
+                header, targets_for_ch, logger_esn, south_by_order
+            )
+            north_counts[ch] = sum(len(v) for v in targets_for_ch.values())
     elif base_devices:
         old_south_by_id = {
             int(t.attrib["id"]): t for t in base_devices if t.attrib.get("id", "").isdigit()
@@ -2858,11 +2873,7 @@ def _build_north_outputs(
     return north_changes, north_counts, unmatched_details
 
 
-def _format_unmatched_markdown(
-    unmatched_details: list[dict[str, Any]],
-    *,
-    blocked_for_formal: bool,
-) -> str:
+def _format_unmatched_markdown(unmatched_details: list[dict[str, Any]]) -> str:
     control_items = [u for u in unmatched_details if u.get("is_control")]
     non_control_items = [u for u in unmatched_details if not u.get("is_control")]
 
@@ -2877,18 +2888,6 @@ def _format_unmatched_markdown(
         if len(items) > limit:
             out.append(f"- …… 其余 {len(items) - limit} 项已省略")
         return out
-
-    if blocked_for_formal:
-        lines = ["**正式还原包已阻断生成**（存在未匹配北向点位，未写入任何正式包制品）：", ""]
-        lines.extend(_fmt_items(unmatched_details))
-        lines += [
-            "",
-            "**下一步处理方式（二选一）**：",
-            "1. 补充或修正南/北向点表及设备映射后重新发送，校验通过后生成 **OAM 正式还原包**；",
-            "2. 若确认这些遥测/遥信缺项可先跳过用于现场测试，"
-            "请回复 **「确认跳过以上缺项生成联调包」**。",
-        ]
-        return "\n".join(lines)
 
     lines = [
         f"- **待手动补齐未匹配点位（共 {len(unmatched_details)} 项，其余已匹配点位及设备配置已全部写入包内）**：",
@@ -2971,7 +2970,7 @@ def build_oam_package(
         )
         same_table_ids: set[int] = set(backup_models.keys())
 
-        south_root, south_by_order, models_by_order = _configure_south(
+        south_root, south_by_order = _configure_south(
             plan=plan,
             device_models=device_models,
             table_numbers=table_numbers,
@@ -2982,7 +2981,7 @@ def build_oam_package(
         changes: dict[str, bytes] = {
             "backup/device/south_device.xml": new_south_xml,
             "backup/device/logger_device.xml": _update_logger_south_info(
-                logger_xml, south_root, models_by_order
+                logger_xml, south_root, device_models
             ),
         }
 
@@ -2996,22 +2995,20 @@ def build_oam_package(
             )
 
         updated_query = _update_point_selection_query(
-            read_fn("device/PointSelectionQueryConfig.json"), plan, models_by_order
+            read_fn("device/PointSelectionQueryConfig.json"), plan, device_models
         )
         if updated_query is not None:
             changes["backup/device/PointSelectionQueryConfig.json"] = updated_query
 
-        used_models_by_tid: dict[int, SouthModel] = {}
-        for m in models_by_order.values():
-            used_models_by_tid[table_numbers[m.sha256]] = m
-        for tid, m in sorted(used_models_by_tid.items()):
-            changes[f"backup/point/{tid}.xml"] = m.xml_bytes
-            src_name = f"{tid}#.xlsx" if use_hash_source else f"{tid}.xlsx"
-            changes[f"backup/point_source/{src_name}"] = m.xlsx_bytes
+        changes.update(
+            _south_point_files(
+                device_models, table_numbers, prefix="backup", use_hash_source=use_hash_source
+            )
+        )
 
         # Validate writable control points up front when algo is active/requested
         if "backup/algo_yaml/XN.yaml" in tar_idx or plan.algo.update_algo:
-            for m in models_by_order.values():
+            for m in device_models.values():
                 _check_writable_algo_points(m)
 
         # Synthetic + Northbound channels
@@ -3021,10 +3018,9 @@ def build_oam_package(
             north_files=north_files,
             plan=plan,
             south_by_order=south_by_order,
-            models_by_order=models_by_order,
+            models_by_order=device_models,
             synthetic=synthetic,
             read_fn=read_fn,
-            tar_idx=tar_idx,
             base_devices=base_devices,
             backup_models=backup_models,
             logger_esn=logger_esn,
@@ -3042,12 +3038,12 @@ def build_oam_package(
                 logger_esn=logger_esn,
                 plan=plan,
                 south_by_order=south_by_order,
-                models_by_order=models_by_order,
+                models_by_order=device_models,
             )
             changes.update(algo_changes)
 
     sig = unmatched_signature(unmatched_details) if unmatched_details else ""
-    model_counts = Counter(m.source_name for m in models_by_order.values())
+    model_counts = Counter(m.source_name for m in device_models.values())
     actual_delivery = "oam_debug" if unmatched_details else "oam_formal"
     out_bytes = write_and_verify_oam_tar(base_backup_bytes, changes)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -3083,7 +3079,7 @@ def build_oam_package(
         lines.append("- **默认值说明**：" + " ".join(plan.notes))
     if unmatched_details:
         lines.append("")
-        lines.append(_format_unmatched_markdown(unmatched_details, blocked_for_formal=False))
+        lines.append(_format_unmatched_markdown(unmatched_details))
     lines.append(
         "- **离线校验边界**：已完成包结构、证书软链、地址区间和可写控制点静态回读；"
         "导入实机后仍需现场核对通讯、遥信极性与主站 AGC/AVC 遥调回执。"
@@ -3134,7 +3130,7 @@ def build_point_pack_zip(
         occupied_table_ids=set(),
         prompt=prompt,
     )
-    south_root, south_by_order, models_by_order = _configure_south(
+    south_root, south_by_order = _configure_south(
         plan=plan,
         device_models=device_models,
         table_numbers=table_numbers,
@@ -3145,12 +3141,7 @@ def build_point_pack_zip(
     files_to_zip: dict[str, bytes] = {
         "south/south_device.xml": new_south_xml,
     }
-    used_models_by_tid: dict[int, SouthModel] = {}
-    for m in models_by_order.values():
-        used_models_by_tid[table_numbers[m.sha256]] = m
-    for tid, m in sorted(used_models_by_tid.items()):
-        files_to_zip[f"south/point/{tid}.xml"] = m.xml_bytes
-        files_to_zip[f"south/point_source/{tid}.xlsx"] = m.xlsx_bytes
+    files_to_zip.update(_south_point_files(device_models, table_numbers, prefix="south"))
 
     synthetic = SyntheticStore(lambda _rel: None)
     default_header = (
@@ -3165,10 +3156,9 @@ def build_point_pack_zip(
         north_files=north_files,
         plan=plan,
         south_by_order=south_by_order,
-        models_by_order=models_by_order,
+        models_by_order=device_models,
         synthetic=synthetic,
         read_fn=lambda _rel: None,
-        tar_idx={},
         base_devices=[],
         backup_models={},
         logger_esn="POINT_PACK_ONLY",
@@ -3180,10 +3170,10 @@ def build_point_pack_zip(
         files_to_zip[k.replace("backup/agvc/", "synthetic/", 1)] = v
 
     if plan.algo.update_algo:
-        for m in models_by_order.values():
+        for m in device_models.values():
             _check_writable_algo_points(m)
 
-    model_counts = Counter(m.source_name for m in models_by_order.values())
+    model_counts = Counter(m.source_name for m in device_models.values())
     manifest = {
         "delivery_type": "point_pack_zip",
         "south_devices": len(plan.devices),
@@ -3217,7 +3207,7 @@ def build_point_pack_zip(
         report_lines.append("- **默认值说明**：" + " ".join(plan.notes))
     if unmatched_details:
         report_lines.append("")
-        report_lines.append(_format_unmatched_markdown(unmatched_details, blocked_for_formal=False))
+        report_lines.append(_format_unmatched_markdown(unmatched_details))
     report_lines.append(
         "- **说明**：当前为不含目标设备身份与证书的 **点表 ZIP**（适用于点表移植/核对）；"
         "如需生成可整机还原的 `.tar.gz`，请补充目标数采 E 导出的 `OAM_backup_*.tar.gz`。"

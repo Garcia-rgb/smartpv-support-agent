@@ -1393,6 +1393,169 @@ async def test_oam_falls_back_to_remote_deepseek_when_local_missing_and_unrestri
         app.dependency_overrides.clear()
 
 
+def test_oam02_synthetic_formal_debug_zip_and_south_table_invariants():
+    from support_agent.services.oam_pack import (
+        DevicePlan,
+        PlannedDevice,
+        build_oam_package,
+        build_point_pack_zip,
+    )
+
+    backup = _sample_oam_backup_tar()
+    hw_model = compile_south_model("SUN2000_5.0.xlsx", _huawei_model_xlsx("5.0"))
+    sg_model = compile_south_model("SG_110CX.xlsx", _sungrow_model_xlsx())
+    plan_same = DevicePlan(
+        devices=[
+            PlannedDevice(
+                order=1, name="NB01", address=7, power_kw=100.0, model_hint="SUN2000_5.0"
+            ),
+            PlannedDevice(
+                order=2, name="NB02", address=8, power_kw=100.0, model_hint="SUN2000_5.0"
+            ),
+        ]
+    )
+    north_missing_ctrl = _make_xlsx(
+        [
+            ("遥测数据点表", [["", "点号", "信号名称"], ["全站", "0", "A相电压"]]),
+            ("遥调数据点表", [["", "点号", "信号名称"], ["全站", "0", "不存在的控制遥调点"]]),
+        ]
+    )
+
+    # 1. Default vs legacy explicit kwargs produce identical formal & debug packages
+    formal_def = build_oam_package(
+        base_backup_name="OAM_backup_test.tar.gz",
+        base_backup_bytes=backup,
+        plan=plan_same,
+        uploaded_models=[hw_model],
+        kb_models=[],
+        north_files=[],
+    )
+    formal_exp = build_oam_package(
+        base_backup_name="OAM_backup_test.tar.gz",
+        base_backup_bytes=backup,
+        plan=plan_same,
+        uploaded_models=[hw_model],
+        kb_models=[],
+        north_files=[],
+        delivery_mode="oam_formal",
+        allow_debug_skip=False,
+        expected_unmatched_sig=None,
+    )
+    assert formal_def.delivery_type == "oam_formal"
+    assert formal_def.summary == formal_exp.summary
+    assert formal_def.unmatched_details == []
+
+    debug_def = build_oam_package(
+        base_backup_name="OAM_backup_test.tar.gz",
+        base_backup_bytes=backup,
+        plan=plan_same,
+        uploaded_models=[hw_model],
+        kb_models=[],
+        north_files=[("north_bad.xlsx", north_missing_ctrl)],
+    )
+    debug_exp = build_oam_package(
+        base_backup_name="OAM_backup_test.tar.gz",
+        base_backup_bytes=backup,
+        plan=plan_same,
+        uploaded_models=[hw_model],
+        kb_models=[],
+        north_files=[("north_bad.xlsx", north_missing_ctrl)],
+        delivery_mode="oam_debug",
+        allow_debug_skip=True,
+        expected_unmatched_sig="legacy-sig",
+    )
+    assert debug_def.delivery_type == "oam_debug"
+    assert debug_def.summary == debug_exp.summary
+    assert debug_def.unmatched_signature == debug_exp.unmatched_signature
+    assert any(u["signal_name"] == "不存在的控制遥调点" for u in debug_def.unmatched_details)
+    assert "控制类未匹配点" in debug_def.reply_markdown
+
+    # 2. Mixed models with occupied table 2 and hash-suffixed point_source naming
+    buf = io.BytesIO()
+    with (
+        tarfile.open(fileobj=io.BytesIO(backup), mode="r:gz") as src,
+        tarfile.open(fileobj=buf, mode="w:gz") as dst,
+    ):
+        for m in src.getmembers():
+            dst.addfile(m, src.extractfile(m) if m.isfile() else None)
+        for name, payload in (
+            ("backup/point/2.xml", hw_model.xml_bytes),
+            ("backup/point_source/2#.xlsx", hw_model.xlsx_bytes),
+        ):
+            ti = tarfile.TarInfo(name)
+            ti.size = len(payload)
+            dst.addfile(ti, io.BytesIO(payload))
+    plan_mix = DevicePlan(
+        devices=[
+            PlannedDevice(
+                order=1, name="NB01", address=7, power_kw=100.0, model_hint="SUN2000_5.0"
+            ),
+            PlannedDevice(order=2, name="NB02", address=8, power_kw=110.0, model_hint="SG_110CX"),
+        ]
+    )
+    mix_res = build_oam_package(
+        base_backup_name="OAM_backup_hash.tar.gz",
+        base_backup_bytes=buf.getvalue(),
+        plan=plan_mix,
+        uploaded_models=[hw_model, sg_model],
+        kb_models=[],
+        north_files=[],
+    )
+    with tarfile.open(fileobj=io.BytesIO(mix_res.tar_bytes), mode="r:gz") as tf:
+        names = set(tf.getnames())
+        assert "backup/point/1.xml" in names
+        assert "backup/point/2.xml" in names
+        assert "backup/point_source/2#.xlsx" in names
+        assert "backup/point_source/1#.xlsx" in names
+        south = ET.fromstring(tf.extractfile("backup/device/south_device.xml").read())
+        assert [(t.findtext("BusiName"), t.findtext("Table")) for t in south.findall("Tag")] == [
+            ("NB01", "2"),
+            ("NB02", "1"),
+        ]
+
+    # 3. Point Pack ZIP writes deduplicated single source workbook & default sub header only
+    zip_res = build_point_pack_zip(
+        plan=plan_same,
+        uploaded_models=[hw_model],
+        kb_models=[],
+        north_files=[("north_bad.xlsx", north_missing_ctrl)],
+    )
+    assert zip_res.delivery_type == "point_pack_zip"
+    with zipfile.ZipFile(io.BytesIO(zip_res.tar_bytes), "r") as zf:
+        assert zf.testzip() is None
+        znames = set(zf.namelist())
+        assert "south/point/1.xml" in znames
+        assert [n for n in znames if n.startswith("south/point_source/")] == [
+            "south/point_source/1.xlsx"
+        ]
+        assert "north/sgcc.yaml" in znames
+        assert "north/sgcc_trd.yaml" not in znames
+        assert "manifest.json" in znames
+
+    # 4. Duplicate IOA in same channel remains rejected
+    north_dup = _make_xlsx(
+        [
+            (
+                "遥测数据点表",
+                [
+                    ["", "点号", "信号名称", "单位"],
+                    ["#1逆变器", "20", "#1逆变器A相电压", "kV"],
+                    ["#1逆变器", "20", "#1逆变器B相电压", "kV"],
+                ],
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match="重复 104 地址"):
+        build_oam_package(
+            base_backup_name="OAM_backup_test.tar.gz",
+            base_backup_bytes=backup,
+            plan=plan_same,
+            uploaded_models=[hw_model],
+            kb_models=[],
+            north_files=[("north_dup.xlsx", north_dup)],
+        )
+
+
 async def test_switching_from_sungrow_to_huawei_ranges_matches_sun2000_not_sg():
     from pathlib import Path
     from support_agent.services.oam_models import scan_model_library
