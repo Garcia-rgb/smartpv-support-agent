@@ -14,8 +14,11 @@ from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA_ROOT = Path(os.environ.get("SUPPORT_AGENT_DATA_DIR", ROOT)).resolve()
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".localdeps")]
+
+from support_agent.desktop_runtime import resolve_desktop_data_root  # noqa: E402
+
+DATA_ROOT = resolve_desktop_data_root(ROOT)
 
 LOADING_HTML = """<!doctype html><meta charset="utf-8"><title>正在启动</title>
 <body style="background:#eef3f8;color:#18334a;font:18px Microsoft YaHei;padding:15vh 12vw">
@@ -95,6 +98,8 @@ def main(pg_manager=None) -> int:
     pg_endpoint = None
     runtime_pointer = None
     managed_kb_dir: Path | None = None
+    rolled_back_sqlite: Path | None = None
+    rolled_back_kb_dir: Path | None = None
     startup_mode = "never_switched"
     pointer_error = None
     launch_token = secrets.token_hex(16)
@@ -108,10 +113,16 @@ def main(pg_manager=None) -> int:
             DATA_ROOT,
             env_requests_pg=env_requests_pg,
         )
-        if runtime_pointer is not None:
+        if startup_mode == "postgres" and runtime_pointer is not None:
             from support_agent.desktop_switch import resolve_managed_kb_dir
 
             managed_kb_dir = resolve_managed_kb_dir(DATA_ROOT, runtime_pointer)
+        elif startup_mode == "rolled_back_legacy" and runtime_pointer is not None:
+            from support_agent.desktop_switch import resolve_rolled_back_legacy_paths
+
+            rolled_back_sqlite, rolled_back_kb_dir = resolve_rolled_back_legacy_paths(
+                DATA_ROOT, runtime_pointer
+            )
     except Exception as exc:
         from support_agent.desktop_postgres import DesktopPostgresError
 
@@ -122,7 +133,9 @@ def main(pg_manager=None) -> int:
                 "DESKTOP_POINTER_CORRUPTED",
                 "桌面运行指针检查失败，已拒绝启动且不会回落到旧 SQLite。",
             )
-    use_managed_pg = (startup_mode == "postgres") or env_requests_pg
+    use_managed_pg = (startup_mode == "postgres") or (
+        env_requests_pg and startup_mode != "rolled_back_legacy"
+    )
     (DATA_ROOT / ".logs").mkdir(parents=True, exist_ok=True)
     service_log = (DATA_ROOT / ".logs/desktop-service.log").open("a", encoding="utf-8")
 
@@ -170,6 +183,16 @@ def main(pg_manager=None) -> int:
             if managed_kb_dir is not None:
                 env["KNOWLEDGE_BASE_DIR"] = str(managed_kb_dir)
                 env["SUPPORT_AGENT_MANAGED_KB_DIR"] = str(managed_kb_dir)
+        elif startup_mode == "rolled_back_legacy" and pointer_error is None:
+            if rolled_back_sqlite is None or rolled_back_kb_dir is None:
+                raise RuntimeError(
+                    "DESKTOP_ROLLBACK_PATH_INVALID: 缺少已绑定的回退 SQLite 或知识库。"
+                )
+            env.pop("SUPPORT_AGENT_DESKTOP_PG", None)
+            env.pop("SUPPORT_AGENT_MANAGED_KB_DIR", None)
+            env["SUPPORT_AGENT_ALLOW_LEGACY_SQLITE"] = "1"
+            env["DATABASE_URL"] = f"sqlite+aiosqlite:///{rolled_back_sqlite.as_posix()}"
+            env["KNOWLEDGE_BASE_DIR"] = str(rolled_back_kb_dir)
         else:
             if startup_mode != "never_switched" or pointer_error is not None:
                 raise RuntimeError(

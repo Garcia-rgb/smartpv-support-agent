@@ -9,8 +9,11 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA_ROOT = Path(os.environ.get("SUPPORT_AGENT_DATA_DIR", ROOT)).resolve()
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".localdeps")]
+
+from support_agent.desktop_runtime import resolve_desktop_data_root  # noqa: E402
+
+DATA_ROOT = resolve_desktop_data_root(ROOT)
 
 
 def run(port: int, token: str, parent_pid: int):

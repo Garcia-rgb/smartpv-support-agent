@@ -31,6 +31,8 @@ build/
 /recovery/
 /本地文档/
 .desktop/
+# 桌面 PG 切换后的受管运行知识库副本，严禁提交到仓库
+/kb_managed/
 
 # 仅供本地评测的真实业务问题
 /tests/fixtures/real_benchmark_68.json

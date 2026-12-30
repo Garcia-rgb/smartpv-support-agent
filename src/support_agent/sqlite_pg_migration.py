@@ -1593,6 +1593,196 @@ async def verify_rag_and_permissions(
     }
 
 
+def derive_representative_chinese_queries(
+    dataset: ValidatedSourceDataset,
+    *,
+    max_queries: int = 3,
+) -> list[str]:
+    """Deterministically pick short representative queries from enabled chunks (no mutation)."""
+    import re
+
+    queries: list[str] = []
+    seen: set[str] = set()
+    chunks = sorted(
+        dataset.tables_rows.get("document_chunks", []),
+        key=lambda row: (str(row.get("document_id") or ""), int(row.get("position") or 0)),
+    )
+    for row in chunks:
+        meta = row.get("metadata") or {}
+        if meta.get("enabled") is False:
+            continue
+        raw_text = str(row.get("content") or "").strip()
+        if not raw_text:
+            continue
+        first_line = raw_text.splitlines()[0].strip()
+        cjk_phrases = re.findall(r"[\u4e00-\u9fff]{4,16}", first_line)
+        candidate = cjk_phrases[0] if cjk_phrases else first_line[:16].strip()
+        if len(candidate) < 2 or candidate in seen:
+            continue
+        seen.add(candidate)
+        queries.append(candidate)
+        if len(queries) >= max_queries:
+            break
+    return queries
+
+
+async def collect_rag_and_permissions_parity_snapshot(
+    db_url: str,
+    *,
+    backend: Any,
+    queries: list[str],
+    account_ids: list[str],
+    effective_settings: Any,
+    top_k: int = 5,
+    embedding_dimension: int = 512,
+) -> dict[str, Any]:
+    """Evaluate retrieval Top-K & visibility using real effective settings (zero forced flags)."""
+    from .models import DocumentAccessGrant, DocumentChunk, UserAccount
+    from .services.cache import MemoryStore, RetrievalCache, reset_store
+    from .services.rag import RAGService
+
+    reset_store()
+    # Keep effective auth / knowledge_access / thresholds verbatim; only bind target DB & vector.
+    rag_settings = effective_settings.model_copy(
+        update={
+            "database_url": db_url,
+            "embedding_backend": backend.name,
+            "embedding_dimension": embedding_dimension,
+        }
+    )
+    engine = create_async_engine(db_url, poolclass=pool.NullPool)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            grant_count = int(
+                (
+                    await session.execute(
+                        sa.select(sa.func.count()).select_from(DocumentAccessGrant)
+                    )
+                ).scalar_one()
+            )
+            all_chunks = (
+                await session.execute(sa.select(DocumentChunk.id, DocumentChunk.chunk_metadata))
+            ).all()
+            disabled_ids = {
+                str(cid)
+                for cid, meta in all_chunks
+                if isinstance(meta, dict) and meta.get("enabled") is False
+            }
+
+            per_account: dict[str, dict[str, Any]] = {}
+            disabled_visible_ids: set[str] = set()
+            for uid in account_ids:
+                user = await session.get(UserAccount, uid)
+                if user is None:
+                    raise MigrationDrillError(
+                        "ACCOUNT_MISSING",
+                        "rag_verify",
+                        "检索与权限对账所需账号在数据库中缺失。",
+                    )
+                rag = RAGService(
+                    session,
+                    backend=backend,
+                    cache=RetrievalCache(MemoryStore()),
+                    settings=rag_settings,
+                    reader=user,
+                )
+                topk_by_query: list[list[list[str]]] = []
+                visible_docs: set[str] = set()
+                for question in queries:
+                    hits = await rag.search(question, top_k=top_k, min_score=0.0)
+                    topk_by_query.append([[hit.chunk.id, hit.document.id] for hit in hits])
+                    for hit in hits:
+                        visible_docs.add(hit.document.id)
+                        if hit.chunk.id in disabled_ids:
+                            disabled_visible_ids.add(hit.chunk.id)
+                per_account[uid] = {
+                    "role": user.role,
+                    "topk_by_query": topk_by_query,
+                    "visible_doc_ids": sorted(visible_docs),
+                }
+    finally:
+        await engine.dispose()
+        reset_store()
+
+    return {
+        "explicit_grant_count": grant_count,
+        "disabled_chunk_count": len(disabled_ids),
+        "disabled_visible_ids": sorted(disabled_visible_ids),
+        "per_account": per_account,
+    }
+
+
+async def verify_rag_and_permissions_parity(
+    source_url: str,
+    target_url: str,
+    *,
+    backend: Any,
+    queries: list[str],
+    account_ids: list[str],
+    effective_settings: Any,
+    top_k: int = 5,
+    embedding_dimension: int = 512,
+    require_non_empty: bool = True,
+) -> dict[str, Any]:
+    """Compare source snapshot vs target PG using effective settings, real accounts & queries."""
+    if not queries:
+        raise MigrationDrillError(
+            "RAG_QUERIES_EMPTY",
+            "rag_verify",
+            "缺少代表性检索查询，拒绝跳过检索一致性校验。",
+        )
+    if not account_ids:
+        raise MigrationDrillError(
+            "ACCOUNT_MISSING",
+            "rag_verify",
+            "缺少用于一致性核验的已有账号。",
+        )
+    source_snap = await collect_rag_and_permissions_parity_snapshot(
+        source_url,
+        backend=backend,
+        queries=queries,
+        account_ids=account_ids,
+        effective_settings=effective_settings,
+        top_k=top_k,
+        embedding_dimension=embedding_dimension,
+    )
+    target_snap = await collect_rag_and_permissions_parity_snapshot(
+        target_url,
+        backend=backend,
+        queries=queries,
+        account_ids=account_ids,
+        effective_settings=effective_settings,
+        top_k=top_k,
+        embedding_dimension=embedding_dimension,
+    )
+    non_empty_ok = True
+    if require_non_empty:
+        # At least one account (typically admin) must obtain non-empty Top-K hits for every query.
+        for q_idx in range(len(queries)):
+            has_hit = any(
+                bool(acct_data["topk_by_query"][q_idx])
+                for acct_data in target_snap["per_account"].values()
+            )
+            if not has_hit:
+                non_empty_ok = False
+                break
+    parity_ok = (
+        source_snap["explicit_grant_count"] == target_snap["explicit_grant_count"]
+        and source_snap["disabled_chunk_count"] == target_snap["disabled_chunk_count"]
+        and source_snap["per_account"] == target_snap["per_account"]
+        and not target_snap["disabled_visible_ids"]
+        and not source_snap["disabled_visible_ids"]
+        and non_empty_ok
+    )
+    return {
+        "ok": parity_ok,
+        "non_empty_ok": non_empty_ok,
+        "queries": list(queries),
+        "source": source_snap,
+        "target": target_snap,
+    }
+
+
 def _query_actual_pg_table_counts(
     session: PgDrillSession,
     db_name: str,
