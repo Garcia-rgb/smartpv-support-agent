@@ -160,3 +160,23 @@ async def test_no_tools_offered_means_no_more_tool_requests() -> None:
 
     assert turn.tool_calls == []
     assert turn.content
+
+
+async def test_precomputed_engineering_plan_skips_graph_and_respects_whitelist() -> None:
+    from support_agent.services.engineering_intents import EngineeringPlan
+
+    plan = EngineeringPlan("calculator", {"expression": "15 * 110"}, display=(1650, "kW", "", None))
+    model = RuleBasedLocalModel(engineering_plan=plan)
+    assert model.graph is None
+
+    turn = await model.chat_with_tools([message("ignored")], offered(build_registry()))
+    assert turn.tool_calls[0].id == "engineering_1"
+    assert requested_tool(turn) == ("calculator", {"expression": "15 * 110"})
+
+    only_device = [build_registry()["query_device"].as_schema()]
+    blocked = await model.chat_with_tools([message("ignored")], only_device)
+    assert blocked.tool_calls == []
+    assert "没有可以使用的工具" in blocked.content
+
+    custom = object()
+    assert RuleBasedLocalModel(graph=custom, engineering_plan=plan).graph is custom

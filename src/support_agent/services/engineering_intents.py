@@ -9,6 +9,7 @@ class EngineeringPlan:
     name: str
     arguments: dict = field(default_factory=dict)
     error: str | None = None
+    display: tuple[float, str, str, float | None] | None = None
 
 
 ORDERS = {
@@ -178,7 +179,9 @@ def parse_capacity_calc(text: str) -> tuple[float, str, str, float | None, str] 
 
 def _capacity_calc(text: str) -> EngineeringPlan | None:
     parsed = parse_capacity_calc(text)
-    return EngineeringPlan("calculator", {"expression": parsed[4]}) if parsed else None
+    if not parsed:
+        return None
+    return EngineeringPlan("calculator", {"expression": parsed[4]}, display=parsed[:4])
 
 
 def plan_engineering(text: str, history: list[dict] | None = None) -> EngineeringPlan | None:

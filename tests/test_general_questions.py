@@ -1,3 +1,4 @@
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -145,22 +146,25 @@ async def test_capacity_calculation_uses_calculator_tool(db_session):
     from support_agent.services.agent import SupportAgent
 
     agent = SupportAgent(db_session, Settings(_env_file=None, privacy_routing_enabled=True))
-    turn = await agent.run_turn("帮我算一下 15 台 110kW 逆变器的总容量，视在功率按 1.1 倍算", [])
-
-    assert turn.status == "completed"
-    assert turn.answer_source == "tool"
-    assert turn.loop is not None
-    assert turn.loop.tool_calls[0].name == "calculator"
-    assert "1650" in turn.answer
-    assert "1815" in turn.answer
-
-    mixed = "帮我计算 8 台 150kW 逆变器加上 2 台 110kW 逆变器的总有功容量和 1.1 倍视在功率"
-    mixed_turn = await agent.run_turn(mixed, [])
-    assert mixed_turn.status == "completed"
-    assert mixed_turn.answer_source == "tool"
-    assert mixed_turn.loop.tool_calls[0].name == "calculator"
-    assert "1420" in mixed_turn.answer
-    assert "1562" in mixed_turn.answer
+    cases = [
+        ("帮我算一下 15 台 110kW 逆变器的总容量，视在功率按 1.1 倍算", ("1650 kW", "1815 kVA")),
+        (
+            "帮我计算 8 台 150kW 逆变器加上 2 台 110kW 逆变器的总有功容量和 1.1 倍视在功率",
+            ("1420 kW", "1562 kVA"),
+        ),
+        ("帮我算一下 15 台 110kW 总容量", ("1650 kW",)),
+        ("帮我算一下 2 台 1.5MW 总容量，视在功率按 1.1 倍", ("3 MW", "3.3 MVA")),
+    ]
+    for prompt, expected_parts in cases:
+        turn = await agent.run_turn(prompt, [])
+        assert turn.status == "completed"
+        assert turn.answer_source == "tool"
+        assert turn.loop is not None
+        call = turn.loop.tool_calls[0]
+        assert call.name == "calculator"
+        assert list(json.loads(call.arguments).keys()) == ["expression"]
+        for part in expected_parts:
+            assert part in turn.answer
 
 
 def test_app_answer_explains_privacy_control_and_prompt_injection_allows_api_key_question():

@@ -13,7 +13,7 @@ import json
 from typing import Any
 
 from ..graph import build_route_graph
-from .engineering_intents import plan_engineering
+from .engineering_intents import EngineeringPlan, plan_engineering
 from .llm import AssistantTurn, ToolCallRequest
 from .modbus_tools import render_modbus, render_registers
 
@@ -59,8 +59,15 @@ def _last_tool_result(messages: list[dict[str, Any]]) -> tuple[str | None, str]:
 class RuleBasedLocalModel:
     """规则驱动的假模型：把分类结果翻译成工具申请，把工具结果翻译成人话。"""
 
-    def __init__(self, graph: Any = None):
-        self.graph = build_route_graph() if graph is None else graph
+    def __init__(
+        self, graph: Any = None, *, engineering_plan: EngineeringPlan | None = None
+    ):
+        self._engineering_plan = engineering_plan
+        self.graph = (
+            graph
+            if graph is not None
+            else (None if engineering_plan is not None else build_route_graph())
+        )
 
     async def chat_with_tools(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
@@ -73,8 +80,12 @@ class RuleBasedLocalModel:
             # 已经拿到过工具结果就不再申请，保证本地模式最多两轮结束。
             return self._finalize(messages)
 
-        text = _last_user_message(messages)
-        plan = plan_engineering(text, messages[:-1])
+        if self._engineering_plan is not None:
+            plan = self._engineering_plan
+            text = ""
+        else:
+            text = _last_user_message(messages)
+            plan = plan_engineering(text, messages[:-1])
         if plan:
             if plan.error:
                 return AssistantTurn(plan.error)

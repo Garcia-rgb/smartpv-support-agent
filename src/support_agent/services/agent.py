@@ -49,7 +49,7 @@ from .agent_loop import (
     run_agent_loop,
 )
 from .business_skills import SKILLS, decide_skill, instructions, issue_state, starts_issue
-from .engineering_intents import parse_capacity_calc, plan_engineering
+from .engineering_intents import plan_engineering
 from .evidence import prepare_evidence_context
 from .general_questions import app_answer, general_question, must_stay_local, requires_knowledge
 from .industry import describe_facets
@@ -344,17 +344,19 @@ class SupportAgent:
         self.local_llm = OpenAICompatibleClient(settings, local=True)
         # 隐私分流启用后，旧 Agent Loop 默认用本地模型处理结构化工具请求；
         # 仅当显式启用 remote_agent_loop_enabled 且未受严格本地审批约束时，才由远程模型驱动 Agent Loop。
-        use_remote_loop = (
-            settings.remote_agent_loop_enabled
-            and self.llm.enabled
-            and not self.local_llm.enabled
-            and not settings.auto_public_chat
-            and settings.approved_remote_payloads is None
-        )
         self.model = model or (
             RuleBasedLocalModel()
-            if (settings.privacy_routing_enabled and not use_remote_loop)
+            if (settings.privacy_routing_enabled and not self._use_remote_agent_loop())
             else (self.llm if settings.llm_enabled else RuleBasedLocalModel())
+        )
+
+    def _use_remote_agent_loop(self) -> bool:
+        return (
+            self.settings.remote_agent_loop_enabled
+            and self.llm.enabled
+            and not self.local_llm.enabled
+            and not self.settings.auto_public_chat
+            and self.settings.approved_remote_payloads is None
         )
 
     async def _general_turn(
@@ -467,22 +469,24 @@ class SupportAgent:
         if self.settings.agentic_rag_enabled:
             private_model = self.local_llm
         hits = await self.retrieve_with_rewrite(text)
+
+        def answer_private(selected_hits: list[SearchHit]):
+            prompt_question = current_question if (history and current_question) else question
+            kwargs: dict[str, Any] = {"skill_id": skill_id}
+            if history:
+                kwargs["history"] = history
+            return private_model.answer(
+                prompt_question,
+                self.evidence_contexts(question, selected_hits, self.settings),
+                **kwargs,
+            )
+
         if hits and hits[0].score >= self.settings.grounded_answer_min_score:
             hits = self.evidence_hits(hits, self.settings)
             answer = summarize_local_retrieval(text, hits)
             if private_model.enabled:
                 try:
-                    prompt_question = (
-                        current_question if (history and current_question) else question
-                    )
-                    kwargs: dict[str, Any] = {"skill_id": skill_id}
-                    if history:
-                        kwargs["history"] = history
-                    answer = await private_model.answer(
-                        prompt_question,
-                        self.evidence_contexts(question, hits, self.settings),
-                        **kwargs,
-                    )
+                    answer = await answer_private(hits)
                 except LLMError as exc:
                     trace_event(
                         "model_fallback", source="local" if private_model.local else "remote",
@@ -505,17 +509,7 @@ class SupportAgent:
             status = "completed"
             if private_model.enabled:
                 try:
-                    prompt_question = (
-                        current_question if (history and current_question) else question
-                    )
-                    kwargs_pf: dict[str, Any] = {"skill_id": skill_id}
-                    if history:
-                        kwargs_pf["history"] = history
-                    answer = await private_model.answer(
-                        prompt_question,
-                        self.evidence_contexts(question, hits, self.settings),
-                        **kwargs_pf,
-                    )
+                    answer = await answer_private(hits)
                 except LLMError:
                     status = "degraded"
             return TurnOutcome(
@@ -934,7 +928,7 @@ class SupportAgent:
                     next_action=plan.name,
                 )
             result = await run_agent_loop(
-                RuleBasedLocalModel(),
+                RuleBasedLocalModel(engineering_plan=plan),
                 text,
                 registry=build_tool_registry(demo_device=self.demo_device),
                 history=history,
@@ -942,8 +936,8 @@ class SupportAgent:
             )
             success = any(record.ok for record in result.tool_calls)
             answer = result.answer
-            if plan.name == "calculator" and success and (cap := parse_capacity_calc(text)):
-                rated, unit_label, breakdown, factor, _ = cap
+            if plan.name == "calculator" and success and plan.display:
+                rated, unit_label, breakdown, factor = plan.display
                 apparent_unit = "MVA" if unit_label == "MW" else "kVA"
                 val = result.tool_calls[0].output
                 try:
@@ -1028,14 +1022,12 @@ class SupportAgent:
         question = normalize_issue_input(text)
         text = normalize_issue_input(text, include_fields=False)
 
-        use_remote_loop = (
-            self.settings.remote_agent_loop_enabled
-            and self.llm.enabled
-            and not self.local_llm.enabled
-            and not self.settings.auto_public_chat
-            and self.settings.approved_remote_payloads is None
-        )
-        if self.settings.privacy_routing_enabled and not use_remote_loop and not _local_tool_request(text):
+        use_remote_loop = self._use_remote_agent_loop()
+        if (
+            self.settings.privacy_routing_enabled
+            and not use_remote_loop
+            and not _local_tool_request(text)
+        ):
             retrieval, contextual_question = conversation_context(question, history, self.settings)
             turn_kwargs: dict[str, Any] = {"skill_id": skill.identifier if skill else None}
             if history:
