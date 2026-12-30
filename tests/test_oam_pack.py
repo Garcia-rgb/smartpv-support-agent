@@ -16,7 +16,13 @@ from sqlalchemy import func, select
 
 from support_agent.config import Settings, get_settings
 from support_agent.main import app
-from support_agent.models import AuditLog, OamPackageArtifact, OamSessionContext, UserAccount
+from support_agent.models import (
+    AuditLog,
+    Message,
+    OamPackageArtifact,
+    OamSessionContext,
+    UserAccount,
+)
 from support_agent.services.auth import hash_password
 from support_agent.services.business_skills import instructions, select_skill
 from support_agent.services.llm import OpenAICompatibleClient
@@ -894,10 +900,35 @@ async def test_oam_skill_consultation_point_zip_and_false_trigger_guard(client, 
     else:
         z_chat = zip_res.json()["chat"]
     assert z_chat["skill_id"] == "oam_pack"
+    assert z_chat["status"] == "completed"
+    assert z_chat["user_message_id"] and z_chat["message_id"]
     pkg = z_chat["package"]
     assert pkg is not None
     assert pkg["package_type"] == "point_pack_zip"
     assert pkg["filename"].endswith(".zip")
+
+    z_msgs = (
+        await db_session.scalars(select(Message).where(Message.session_id == z_chat["session_id"]))
+    ).all()
+    assert len(z_msgs) == 2
+    assert {m.role for m in z_msgs} == {"user", "assistant"}
+    z_artifacts = (
+        await db_session.scalars(
+            select(OamPackageArtifact).where(OamPackageArtifact.session_id == z_chat["session_id"])
+        )
+    ).all()
+    assert len(z_artifacts) == 1
+    assert z_artifacts[0].message_id == z_chat["message_id"]
+    z_audits = (
+        await db_session.scalars(
+            select(AuditLog).where(
+                AuditLog.resource == z_chat["session_id"],
+                AuditLog.action == "business_skill_activated",
+            )
+        )
+    ).all()
+    assert len(z_audits) == 1
+    assert z_audits[0].detail["mode"] == "point_pack_zip"
 
     dl = await client.get(pkg["download_url"])
     assert dl.status_code == 200
@@ -927,8 +958,32 @@ async def test_formal_pack_gates_debug_pack_and_invalidation(client, db_session)
         files=[("files", ("cand.tar.gz", backup_1, "application/gzip"))],
     )
     assert cand.status_code == 200
-    assert cand.json()["chat"]["status"] == "needs_clarification"
-    assert cand.json()["chat"]["package"] is None
+    cand_chat = cand.json()["chat"]
+    assert cand_chat["status"] == "needs_clarification"
+    assert cand_chat["package"] is None
+    cand_msgs = (
+        await db_session.scalars(
+            select(Message).where(Message.session_id == cand_chat["session_id"])
+        )
+    ).all()
+    assert len(cand_msgs) == 2
+    cand_audits = (
+        await db_session.scalars(
+            select(AuditLog).where(
+                AuditLog.resource == cand_chat["session_id"],
+                AuditLog.action == "business_skill_activated",
+            )
+        )
+    ).all()
+    assert len(cand_audits) == 1
+    cand_artifacts = (
+        await db_session.scalars(
+            select(OamPackageArtifact).where(
+                OamPackageArtifact.session_id == cand_chat["session_id"]
+            )
+        )
+    ).all()
+    assert len(cand_artifacts) == 0
 
     # (b) Mismatched target ESN -> blocked
     mismatch = await client.post(
@@ -991,6 +1046,12 @@ async def test_formal_pack_gates_debug_pack_and_invalidation(client, db_session)
     assert reupload.status_code == 200
     assert reupload.json()["chat"]["status"] == "needs_clarification"
     assert reupload.json()["chat"]["package"] is None
+    reup_ctx = await db_session.get(OamSessionContext, b_chat["session_id"])
+    assert reup_ctx is not None
+    assert reup_ctx.last_plan["_meta"]["target_confirmed"] is False
+    assert reup_ctx.last_plan["_meta"]["logger_esn"] == "CLD2611E3R99999XX"
+    assert reup_ctx.last_plan.get("devices")
+    assert (await db_session.scalar(select(func.count()).select_from(OamPackageArtifact))) == 1
 
     # (f1) Unmatched control point (遥控/遥调) -> one-step pending-fill debug pack listing control items
     north_bad_ctrl = _make_xlsx(
