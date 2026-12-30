@@ -3468,11 +3468,9 @@ def _verify_local_desktop_app_readback(
         ],
         cwd=str(data_root),
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        encoding="utf-8",
-        errors="replace",
-        text=True,
+        # The probe uses HTTP only. Unread Windows pipes fill during long history scans.
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     receipts: list[ProbeLoginReceipt] = []
     try:
