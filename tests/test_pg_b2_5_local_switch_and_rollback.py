@@ -1404,9 +1404,9 @@ def test_b2_5_cli_and_service_reject_data_root_junction_or_symlink(tmp_path: Pat
             parent_link.symlink_to(holder, target_is_directory=True)
             created_links.append(parent_link)
 
-        # Positive control: ordinary directory, default CLI invocation (no action arg).
+        # No PYTHONPATH assistance: the local CLI must prefer src over a stale .localdeps.
         ok_proc = subprocess.run(
-            [sys.executable, str(LOCAL_SWITCH_CLI)],
+            [sys.executable, "-I", str(LOCAL_SWITCH_CLI)],
             cwd=str(tmp_path),
             env=_cli_env(normal_root),
             capture_output=True,

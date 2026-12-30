@@ -24,9 +24,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 _RAW_FILE = Path(__file__)
 RAW_ROOT = (_RAW_FILE if _RAW_FILE.is_absolute() else (Path.cwd() / _RAW_FILE)).parents[1]
-for extra in (ROOT / "src", ROOT / ".localdeps"):
-    if str(extra) not in sys.path:
-        sys.path.insert(0, str(extra))
+# Match start_desktop.py even when .localdeps contains an older application package.
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".localdeps")]
 
 from support_agent.desktop_local_switch import (  # noqa: E402
     apply_local_desktop_switch,
